@@ -6,7 +6,8 @@ services:
     cap_add: [NET_ADMIN]                          # with /dev/net/tun: a real tailscale0, so every host port is reachable
     devices: ["/dev/net/tun:/dev/net/tun"]        # (drop both for userspace mode: only ssh is published)
     environment:
-      CANARY: "100.64.0.10:6443"                  # a homelab host:port that must be reachable through a working pathway
+      CANARY: "100.64.0.10:443"                   # tailnet host:port the Tailscale pathways must reach (an ingress node; tag:agent may reach tag:k3s:443)
+      TUNNEL_CANARY: "10.43.0.10:53"              # for the wstunnel fallback: the cluster DNS service (TCP), always up, reachable from the gateway pod
       TS_AUTHKEY: tskey-auth-...                  # ephemeral, pre-authorized, tag:agent
       TS_HOSTNAME: my-server                      # optional; default is the machine's hostname
       TUNNEL_URL: wss://tunnel.vmd1.dev           # optional: enables the fallbacks below

@@ -98,7 +98,7 @@ pathways:
   #    when every Tailscale pathway above failed, e.g. the tailnet's control plane itself is unreachable.
   - name: wss-443
     type: wstunnel
-    canary: "10.43.0.1:443"        # a LAN/cluster address: the gateway pod cannot reach tailnet IPs
+    canary: "10.43.0.10:53"        # a LAN/cluster address (kube-dns over TCP): the gateway pod cannot reach tailnet IPs
     url: "wss://tunnel.vmd1.dev:443"
     gateway_host: tunnel.vmd1.dev
     secret_file: /run/secrets/tunnel_secret

@@ -74,16 +74,16 @@ DNS-only record). The gateway's secrets are SOPS-encrypted in that directory and
 The image is built by `.github/workflows/tunnel-agent-image.yaml` (amd64 and arm64 on native runners) and published to
 `ghcr.io/vmd1/tunnel-agent` on pushes to `main`.
 
-**Still yours to do (not applied): the Tailscale ACL.** The Tailscale pathways need an auth key for `tag:agent`, and the tag does
-not exist in `tailscale/policy.hujson`. A minimal addition (ssh only; adjust the `src`):
+**The Tailscale ACL** is in `tailscale/policy.hujson` (the PR's `Tailscale ACL Preview` check runs its tests against the real tailnet; merging to main applies it):
+`tag:agent` is owned by `group:admin`, who can reach an agent on tcp 22, 80, 443 and 5000 (and Tailscale SSH, nonroot). An agent
+can reach only `tag:k3s` on 53 and tcp 443, which is what the `CANARY` health check uses (an ingress node, e.g. `100.64.0.10:443`):
+no ssh, no Kubernetes API, no other agents. Mint the auth key as ephemeral, pre-authorized, tag `tag:agent`. Until the policy is
+merged only the wstunnel-only pathway (5) works.
 
-```jsonc
-"tagOwners": { "tag:agent": ["group:admin"] },
-"grants":    [ { "src": ["group:admin"], "dst": ["tag:agent"], "ip": ["tcp:22"] } ]
-// the agent's own health check (CANARY) needs a grant the other way: tag:agent -> that one host:port only
-```
-
-Without it, only the wstunnel-only pathway (5) works.
+**`CANARY` vs `TUNNEL_CANARY`.** `CANARY` is checked through the Tailscale pathways, so it is a tailnet address. Pathway 5 is checked
+by connecting *from the gateway pod*, which is not on the tailnet, so it takes `TUNNEL_CANARY`: a cluster address. Use
+`10.43.0.10:53`, the `kube-dns` service over TCP: always up, inside the cidr the agent secret allows (`10.43.0.0/16`), and not tied
+to any one node. (`10.43.0.1:443`, the Kubernetes API, also works.)
 
 ## SSH into the server
 

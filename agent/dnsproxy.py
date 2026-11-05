@@ -18,6 +18,13 @@ import ssl
 import struct
 import time
 
+try:  # HTTP/2 is what RFC 8484 requires of DoH clients, and some servers (dnsdist behind Traefik) refuse HTTP/1.1
+    import h2.config
+    import h2.connection
+    import h2.events
+except ImportError:  # pragma: no cover - the image installs it; without it only HTTP/1.1 is offered
+    h2 = None
+
 log = logging.getLogger("tunnel-agent.dns")
 
 DEFAULT_DNS = {
@@ -252,6 +259,8 @@ class DohUpstream(Upstream):
     async def _post(self, ip, wire):
         r, w = await asyncio.open_connection(ip, self.port, ssl=self.stub.ssl_ctx, server_hostname=self.host)
         try:
+            if w.get_extra_info("ssl_object").selected_alpn_protocol() == "h2":
+                return await self._post_h2(r, w, wire)
             w.write((f"POST {self.path} HTTP/1.1\r\nHost: {self.host}\r\nUser-Agent: tunnel-agent\r\n"
                      f"Content-Type: application/dns-message\r\nAccept: application/dns-message\r\n"
                      f"Content-Length: {len(wire)}\r\nConnection: close\r\n\r\n").encode() + wire)
@@ -259,6 +268,43 @@ class DohUpstream(Upstream):
             status, _, body = await read_http_response(r)
         finally:
             w.close()
+        if status != 200:
+            raise RuntimeError(f"HTTP {status}")
+        return body
+
+
+    async def _post_h2(self, r, w, wire):
+        conn = h2.connection.H2Connection(h2.config.H2Configuration(client_side=True, header_encoding="utf-8"))
+        conn.initiate_connection()
+        sid = conn.get_next_available_stream_id()
+        conn.send_headers(sid, [(":method", "POST"), (":scheme", "https"), (":authority", self.host),
+                                (":path", self.path), ("user-agent", "tunnel-agent"),
+                                ("content-type", "application/dns-message"), ("accept", "application/dns-message"),
+                                ("content-length", str(len(wire)))])
+        conn.send_data(sid, wire, end_stream=True)
+        w.write(conn.data_to_send())
+        await w.drain()
+        status, body = None, b""
+        while True:
+            data = await r.read(65535)
+            if not data:
+                raise ConnectionError("connection closed before the response ended")
+            done = False
+            for ev in conn.receive_data(data):
+                if isinstance(ev, h2.events.ResponseReceived):
+                    status = int(dict(ev.headers)[":status"])
+                elif isinstance(ev, h2.events.DataReceived):
+                    body += ev.data
+                    conn.acknowledge_received_data(ev.flow_controlled_length, ev.stream_id)
+                    if len(body) > 65535:
+                        raise ValueError("response too large")
+                elif isinstance(ev, h2.events.StreamEnded):
+                    done = True
+                elif isinstance(ev, (h2.events.StreamReset, h2.events.ConnectionTerminated)):
+                    raise ConnectionError(f"http/2 {type(ev).__name__}")
+            w.write(conn.data_to_send())
+            if done:
+                break
         if status != 200:
             raise RuntimeError(f"HTTP {status}")
         return body
@@ -306,6 +352,7 @@ class DnsStub:
         self.cfg, self.clock = c, clock
         self.timeout, self.cooldown = float(c["timeout"]), float(c["cooldown"])
         self.ssl_ctx = ssl_ctx or ssl.create_default_context()
+        self.ssl_ctx.set_alpn_protocols(["h2", "http/1.1"] if h2 else ["http/1.1"])
         self.local = tuple(s.strip(".").lower() for s in list(c["local_suffixes"]) + list(local_suffixes_extra))
         self.network = NetworkUpstream(self, network_servers or [])
         self.upstreams: list[Upstream] = []

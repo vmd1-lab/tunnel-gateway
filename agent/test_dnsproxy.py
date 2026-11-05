@@ -284,3 +284,56 @@ def test_resolv_conf_is_rewritten_restored_and_survives_an_agent_restart(tmp_pat
     assert servers == [("127.0.0.11", 53)]
     dnsproxy.restore_resolv(str(rc), str(saved))
     assert rc.read_text().startswith("nameserver 127.0.0.11")
+
+
+async def doh_h2_only(certs, handler):
+    """Like dnsdist behind Traefik: speaks HTTP/2 only and answers HTTP/1.1 with 400."""
+    import h2.config
+    import h2.connection
+    import h2.events
+    f = Fake(handler)
+    ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+    ctx.load_cert_chain(certs / "s.crt", certs / "s.key")
+    ctx.set_alpn_protocols(["h2", "http/1.1"])
+
+    async def h(r, w):
+        try:
+            if w.get_extra_info("ssl_object").selected_alpn_protocol() != "h2":
+                w.write(b"HTTP/1.1 400 Bad Request\r\nConnection: close\r\n\r\n")
+                await w.drain()
+                return
+            conn = h2.connection.H2Connection(h2.config.H2Configuration(client_side=False))
+            conn.initiate_connection()
+            w.write(conn.data_to_send())
+            bodies = {}
+            while True:
+                data = await r.read(65535)
+                if not data:
+                    return
+                for ev in conn.receive_data(data):
+                    if isinstance(ev, h2.events.DataReceived):
+                        bodies[ev.stream_id] = bodies.get(ev.stream_id, b"") + ev.data
+                        conn.acknowledge_received_data(ev.flow_controlled_length, ev.stream_id)
+                    elif isinstance(ev, h2.events.StreamEnded):
+                        body = bodies.pop(ev.stream_id, b"")
+                        f.note(body)
+                        resp = f.handler(body)
+                        conn.send_headers(ev.stream_id, [(":status", "200"), ("content-type", "application/dns-message")])
+                        conn.send_data(ev.stream_id, resp, end_stream=True)
+                w.write(conn.data_to_send())
+                await w.drain()
+        except Exception:
+            pass
+        finally:
+            w.close()
+    srv = await asyncio.start_server(h, "127.0.0.1", 0, ssl=ctx)
+    return f, srv.sockets[0].getsockname()[1]
+
+
+def test_doh_over_http2_works_against_a_server_that_refuses_http11(certs):
+    async def go():
+        f, port = await doh_h2_only(certs, answer)
+        s = stub(certs, [entry("dns1.test", port)])
+        resp = await s.resolve(dnsproxy.build_query("example.com"))
+        assert dnsproxy.answer_ips(resp) == ["192.0.2.1"] and f.hits == 1 and s.stats["doh:dns1.test"]["served"] == 1
+    run(go())
