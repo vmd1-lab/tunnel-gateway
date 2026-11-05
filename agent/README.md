@@ -67,11 +67,13 @@ identity and one state dir. Nothing else is written, apart from `/etc/resolv.con
 
 ## Server side
 
-Pathway 1 needs only the tailnet. Pathways 2-5 need the gateway, a wstunnel server deployed from
-[`kubernetes/resources/projects/tunnel-gateway`](../kubernetes/resources/projects/tunnel-gateway/README.md) (Flux, `tunnel.vmd1.dev`,
-DNS-only record). The gateway's secrets are SOPS-encrypted in that directory and, for the operator, in
-`secrets/tunnel/agent-test.env.sops.json` (restored to `~/.vmd1/tunnel/agent-test.env` by `secrets/vault.sh unseal`).
-The image is built by `.github/workflows/tunnel-agent-image.yaml` (amd64 and arm64 on native runners) and published to
+Pathway 1 needs only the tailnet. Pathways 2-5 need the gateway: two wstunnel replicas deployed from
+[`kubernetes/resources/projects/tunnel-gateway`](../kubernetes/resources/projects/tunnel-gateway/README.md) (Flux; `tunnel.vmd1.dev`,
+`tunnel-0.vmd1.dev`, `tunnel-1.vmd1.dev`, DNS-only records). Nothing is configured by hand there: **one `TunnelAgent` object per
+server** (`kubernetes/resources/projects/tunnel-gateway/agents.yaml`) makes the controller issue that agent's own secrets and allow
+them on the gateway. Get the agent's environment with `scripts/agent-env.sh <name>` (add `CANARY` and `TS_AUTHKEY`), revoke it with
+`suspended: true` or by deleting the object, rotate with `rotationToken` (or automatically every 90 days; the old secrets keep
+working for 24 h). The image is built by `.github/workflows/tunnel-agent-image.yaml` (amd64 and arm64 on native runners) and published to
 `ghcr.io/vmd1/tunnel-agent` on pushes to `main`.
 
 **The Tailscale ACL** is in `tailscale/policy.hujson` (the PR's `Tailscale ACL Preview` check runs its tests against the real tailnet; merging to main applies it):
@@ -95,14 +97,15 @@ By default (no `expose:` in the config) the agent publishes **only the host's ss
   without a list, and services bound to loopback only are not.
 - **Fallback (pathway 5), Tailscale blocked on both ends:** the agent opens a reverse tunnel to the gateway. The gateway's
   listener is bound to the **gateway pod's loopback**: not on the internet, not on the cluster network. The only way in is a
-  `wstunnel client` with a separate client secret that may only forward to that loopback range (`gateway/restrictions.yaml`):
+  `wstunnel client` holding that agent's own client secret, which may only forward to that agent's reverse port on the pod's loopback.
+  The reverse tunnel lives in whichever gateway replica the agent is connected to, so use the helper, which fetches the secret and port
+  with `kubectl`, tries each replica and keeps the one that answers with an SSH banner:
 
 ```bash
-wstunnel client --tls-verify-certificate -L tcp://2222:127.0.0.1:<gateway_port> --http-upgrade-path-prefix "$CLIENT_SECRET" wss://tunnel.vmd1.dev:443 &
-ssh -p 2222 user@127.0.0.1
+tunnel-agent/scripts/ssh-agent.sh <agent-name> <user> [ssh options or a command]
 ```
 
-`<gateway_port>` is shown by `curl -s localhost:9099` on the server (derived from the hostname, 20000-20099).
+(Needs `kubectl`, `wstunnel` and `ssh` on the Mac. The port is allocated by the controller: `kubectl -n tunnel-gateway get ta`.)
 
 Security notes: wstunnel does **not** verify the server certificate unless `--tls-verify-certificate` is passed. `verify_tls: auto` (the
 default) verifies when the certificate checks out and otherwise carries on unverified with a warning, so a network that re-signs TLS
@@ -111,8 +114,10 @@ Unverified means a middlebox can read that pathway's secret and traffic: tolerab
 own traffic end to end and the secret only reaches tailscale.com), but pathway 5's secret opens the homelab LAN and its SOCKS traffic
 is not otherwise encrypted, so set `verify_tls: true` on it if you would rather it fail. A privileged (non-`via`) pathway over plain `ws://` is refused at
 startup, because it would put its secret and the homelab traffic on the wire in the clear; the unprivileged `via` pathway may use
-`ws://` since Tailscale's own traffic is end-to-end encrypted. There is one gateway (a single wstunnel pod behind Traefik);
-the ingress nodes in front of it are interchangeable entry points. `curl -s localhost:9099` shows each pathway's `tunnel` URL.
+`ws://` since Tailscale's own traffic is end-to-end encrypted. There are two gateway replicas (one per `uk-home` node):
+`TUNNEL_URL` lists them with the agent's own replica first, and pathway 5 fails over to the other one and returns when the first is
+back. A restart of one replica drops only the tunnels on it, and those agents are back on the other within a few probe intervals (an
+open ssh session still breaks). The ingress nodes in front are interchangeable entry points. `curl -s localhost:9099` shows each pathway's `tunnel` URL.
 
 ## DNS
 
@@ -125,8 +130,9 @@ DoH hosts without fixed IPs are looked up through the others first. Names withou
 resolvers cannot answer them. With `network_mode: host` the container's resolv.conf is its own copy, so the host's is untouched.
 Per-upstream counters are in the status endpoint under `dns`. Configure it with the `dns:` block in `config.example.yaml`.
 
-**Caveat:** `dns.vmd1.dev` returned HTTP 400 and `dns.848226.xyz` HTTP 404 in testing, so they were skipped (the agent fell
-through to Cloudflare). They need to serve RFC 8484 POST at `/dns-query`, or set `path:` on the entry.
+DoH uses HTTP/2 (negotiated by ALPN), falling back to HTTP/1.1 for servers that do not offer it: `dns.vmd1.dev` (dnsdist behind
+Traefik) answers HTTP/1.1 with 400 and serves only HTTP/2, which is what RFC 8484 requires of clients. `dns.848226.xyz` is not served
+yet (HTTP 404), so it is skipped until it is.
 
 ## Security: the ACL is mandatory
 
@@ -136,7 +142,7 @@ from tailnet peers the ACL allows, not just the `expose` ones (shown in the lab)
 ## Status
 
 Tested in a local Docker lab (Headscale as the control plane, two wstunnel gateways, an internet-less network where only the
-agent sits), plus 26 unit tests (`python -m pytest tunnel-agent`).
+agent sits), plus unit tests (`python -m pytest tunnel-agent kubernetes/resources/projects/tunnel-gateway/controller`).
 
 | Piece | State |
 | :--- | :--- |
@@ -151,4 +157,4 @@ agent sits), plus 26 unit tests (`python -m pytest tunnel-agent`).
 | DNS stub | Unit tested (fake TLS DoH, plain and network fallbacks, cache, TC); real `dns.google` and Cloudflare verified; blackholed first upstream falls through |
 | Dockerfile | Builds, pinned and checksummed binaries (amd64 and arm64 hashes; only the host arch was built) |
 | Against Tailscale's real control plane / real blocked network | **Not tested**: the lab used Headscale. Test pathway 1 and 2 once with a real key |
-| Gateway deployment | **Not deployed**; `tag:agent` is not in `tailscale/policy.hujson` |
+| Gateway deployment | **Not deployed** (Flux applies it on merge). The controller, the rendered restrictions (real wstunnel: own port only, cross-agent denied, suspended denied, live revoke without restart) and the failover helper were tested in the lab; the manifests were only built with kustomize |

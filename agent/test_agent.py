@@ -450,3 +450,20 @@ def test_env_config_minimal_and_errors(monkeypatch):
     assert x["expose"][1] == {"name": "web", "target": "127.0.0.1:8080", "tailnet_port": "8080", "gateway_port": "20081"}
     assert x["dns"] == {"enabled": False, "doh": [{"host": "dns.google"}, {"host": "cloudflare-dns.com"}]}
     assert agent.config_from_env({"CANARY": "h:1", "TS_AUTHKEY": "k", "EXPOSE": "none"})["expose"] == []
+
+
+def test_several_gateway_urls_make_ordered_wstunnel_pathways_and_via_uses_the_first_or_its_own(monkeypatch):
+    monkeypatch.setattr(agent, "can_tun", lambda: False)
+    env = {"CANARY": "h:1", "TS_AUTHKEY": "k", "TUNNEL_SECRET": "p", "TUNNEL_VIA_SECRET": "v",
+           "TUNNEL_URL": "wss://tunnel-1.example, wss://tunnel-0.example", "TUNNEL_CANARY": "10.43.0.10:53"}
+    cfg = agent.config_from_env(env)
+    names = [p["name"] for p in cfg["pathways"]]
+    assert names == ["tailscale", "tailscale-wss", "wss-tunnel", "wss-tunnel-2"]
+    ws = [p for p in cfg["pathways"] if p["type"] == "wstunnel"]
+    assert [p["url"] for p in ws] == ["wss://tunnel-1.example", "wss://tunnel-0.example"]
+    assert [p["gateway_host"] for p in ws] == ["tunnel-1.example", "tunnel-0.example"]
+    assert all(p["canary"] == "10.43.0.10:53" for p in ws)
+    assert cfg["pathways"][1]["via"]["url"] == "wss://tunnel-1.example"
+    cfg = agent.config_from_env({**env, "TUNNEL_VIA_URL": "wss://tunnel.example"})
+    assert cfg["pathways"][1]["via"]["url"] == "wss://tunnel.example"
+    agent.build_pathways(cfg)  # and the whole thing is a valid config
