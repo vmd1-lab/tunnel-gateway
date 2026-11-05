@@ -1,0 +1,452 @@
+"""Tests for the pathway supervisor and relay. Run: python -m pytest tunnel-agent  (needs pytest, pytest-asyncio-free:
+each test drives its own event loop)."""
+import asyncio
+import os
+import struct
+import sys
+
+sys.path.insert(0, os.path.dirname(__file__))
+import agent  # noqa: E402
+
+
+def run(coro):
+    return asyncio.run(coro)
+
+
+async def echo_server():
+    async def h(r, w):
+        while d := await r.read(1024):
+            w.write(d)
+            await w.drain()
+        w.close()
+    s = await asyncio.start_server(h, "127.0.0.1", 0)
+    return s, s.sockets[0].getsockname()[1]
+
+
+async def fake_socks(reject=False):
+    """A minimal SOCKS5 server that connects to the requested target (or refuses everything)."""
+    async def h(r, w):
+        try:
+            n = (await r.readexactly(2))[1]
+            await r.readexactly(n)
+            w.write(b"\x05\x00")
+            _, _, _, atyp = await r.readexactly(4)
+            host = await agent.read_addr(r, atyp)
+            port = struct.unpack("!H", await r.readexactly(2))[0]
+            if reject:
+                w.write(b"\x05\x05\x00\x01\x00\x00\x00\x00\x00\x00")
+                w.close()
+                return
+            ur, uw = await asyncio.open_connection(host, port)
+            w.write(b"\x05\x00\x00\x01\x00\x00\x00\x00\x00\x00")
+            await agent.relay(r, w, ur, uw)
+        except Exception:
+            w.close()
+    s = await asyncio.start_server(h, "127.0.0.1", 0)
+    return s, s.sockets[0].getsockname()[1]
+
+
+class FakePath(agent.Pathway):
+    """A pathway backed by an in-process SOCKS server; `broken` makes it refuse, `fail_start` makes start() raise."""
+
+    def __init__(self, name, fail_start=False, broken=False):
+        super().__init__(name)
+        self.fail_start, self.broken, self.server, self.starts = fail_start, broken, None, 0
+
+    async def start(self):
+        self.starts += 1
+        if self.fail_start:
+            raise RuntimeError("cannot start")
+        self.server, self.port = await fake_socks(self.broken)
+
+    async def stop(self):
+        if self.server:
+            self.server.close()
+            self.server = None
+
+
+class Clock:
+    def __init__(self):
+        self.t = 1000.0
+
+    def __call__(self):
+        return self.t
+
+
+def make_sup(paths, canary_port, clock, **kw):
+    kw.setdefault("start_timeout", 0.2)
+    kw.setdefault("start_poll", 0.05)
+    kw.setdefault("probe_timeout", 1)
+    return agent.Supervisor(paths, ("127.0.0.1", canary_port), clock=clock, **kw)
+
+
+def test_socks_roundtrip_and_domain_encoding():
+    async def go():
+        echo, eport = await echo_server()
+        proxy, pport = await fake_socks()
+        r, w = await agent.socks5_connect("127.0.0.1", eport, ("127.0.0.1", pport))
+        w.write(b"hello")
+        assert await r.readexactly(5) == b"hello"
+        w.close()
+        assert agent.encode_addr("example.com") == b"\x03\x0bexample.com"
+        assert agent.encode_addr("10.0.0.1") == b"\x01\x0a\x00\x00\x01"
+        assert agent.encode_addr("::1")[0] == 4
+    run(go())
+
+
+def test_picks_first_healthy_and_skips_failed():
+    async def go():
+        echo, eport = await echo_server()
+        a, b, c = FakePath("ts", fail_start=True), FakePath("wss", broken=True), FakePath("ws")
+        sup = make_sup([a, b, c], eport, Clock())
+        await sup.tick()
+        assert sup.active is c
+        assert sup.info["ts"]["state"] == "failed" and "cannot start" in sup.info["ts"]["error"]
+        assert sup.info["wss"]["state"] == "failed"
+        assert sup.info["ws"]["state"] == "active"
+        r, w = await sup.connect("127.0.0.1", eport)
+        w.write(b"x")
+        assert await r.readexactly(1) == b"x"
+        w.close()
+        await c.stop()
+    run(go())
+
+
+def test_failover_when_active_dies_and_backoff_is_respected():
+    async def go():
+        echo, eport = await echo_server()
+        clock = Clock()
+        a, b = FakePath("ts"), FakePath("wss")
+        sup = make_sup([a, b], eport, clock, fail_threshold=2)
+        await sup.tick()
+        assert sup.active is a
+        a.server.close()  # the pathway's proxy vanishes: probes now fail
+        await sup.tick()
+        assert sup.active is a and sup.fails == 1  # one miss is tolerated
+        await sup.tick()
+        assert sup.active is b  # threshold reached, fell over in the same tick
+        assert sup.info["ts"]["state"] == "failed" and sup.status()["pathways"]["ts"]["retry_in_s"] > 0
+        starts = a.starts
+        await sup.tick()
+        assert a.starts == starts  # still backing off, not retried
+        await b.stop()
+    run(go())
+
+
+def test_upgrade_back_to_preferred_pathway():
+    async def go():
+        echo, eport = await echo_server()
+        clock = Clock()
+        a, b = FakePath("ts", fail_start=True), FakePath("wss")
+        sup = make_sup([a, b], eport, clock, upgrade_interval=300, backoff_base=10)
+        await sup.tick()
+        assert sup.active is b
+        a.fail_start = False  # the network now lets Tailscale through
+        clock.t += 100
+        await sup.tick()
+        assert sup.active is b  # too early to look again
+        clock.t += 250
+        await sup.tick()
+        assert sup.active is a
+        assert b.server is None  # old pathway was shut down after the switch
+        assert sup.info["wss"]["state"] == "idle"
+        await a.stop()
+    run(go())
+
+
+def test_no_pathway_gives_clean_socks_failure():
+    async def go():
+        echo, eport = await echo_server()
+        sup = make_sup([FakePath("ts", fail_start=True)], eport, Clock())
+        await sup.tick()
+        assert sup.active is None
+        fe = agent.FrontEnd(sup)
+        server = await asyncio.start_server(fe.socks, "127.0.0.1", 0)
+        port = server.sockets[0].getsockname()[1]
+        try:
+            await agent.socks5_connect("127.0.0.1", eport, ("127.0.0.1", port))
+            assert False, "expected failure"
+        except agent.SocksError:
+            pass
+    run(go())
+
+
+def test_front_end_forward_and_status():
+    async def go():
+        echo, eport = await echo_server()
+        p = FakePath("ts")
+        sup = make_sup([p], eport, Clock())
+        await sup.tick()
+        fe = agent.FrontEnd(sup)
+        fwd = await asyncio.start_server(fe.forward("127.0.0.1", eport), "127.0.0.1", 0)
+        r, w = await asyncio.open_connection("127.0.0.1", fwd.sockets[0].getsockname()[1])
+        w.write(b"ping")
+        assert await asyncio.wait_for(r.readexactly(4), 3) == b"ping"
+        w.close()
+        st = sup.status()
+        assert st["active"] == "ts" and st["pathways"]["ts"]["state"] == "active"
+        await p.stop()
+    run(go())
+
+
+def test_split_hostport():
+    assert agent.split_hostport("127.0.0.1:1080") == ("127.0.0.1", 1080)
+    assert agent.split_hostport("[::1]:9") == ("::1", 9)
+
+
+def test_parse_expose_validates():
+    ok = agent.parse_expose([{"name": "ssh", "target": "127.0.0.1:22", "tailnet_port": "22"}])
+    assert ok[0]["tailnet_port"] == 22
+    import pytest
+    with pytest.raises(SystemExit):
+        agent.parse_expose([{"name": "ssh", "target": "127.0.0.1:22"}])  # no tailnet_port
+    dup = {"name": "a", "target": "h:1", "tailnet_port": 1}
+    with pytest.raises(SystemExit):
+        agent.parse_expose([dup, {**dup, "name": "b"}])  # same ports twice
+
+
+def test_wstunnel_argv_reverse_tunnel_is_loopback_and_tls_is_verified(monkeypatch):
+    async def go():
+        async def trusted(url, sni=None, timeout=6.0):
+            return True
+        monkeypatch.setattr(agent, "tls_verifies", trusted)
+        p = agent.WstunnelPath("wss", {"url": "wss://t.example:443", "secret": "S3CRET", "sni": "t.example",
+                                       "gateway_host": "gw.example"})
+        p.port = 1101
+        p.expose = agent.parse_expose([{"name": "ssh", "target": "127.0.0.1:22", "tailnet_port": 22,
+                                        "gateway_port": 20022}])
+        got = {}
+
+        async def fake_spawn(*argv, env=None):
+            got["argv"] = list(argv)
+
+        p.spawn = fake_spawn
+        p.alive = lambda: True
+        await p.start()
+        a = got["argv"]
+        assert a[:2] == ["wstunnel", "client"] and a[-1] == "wss://t.example:443"
+        assert a[a.index("-L") + 1] == "socks5://127.0.0.1:1101"
+        assert a[a.index("-R") + 1] == "tcp://127.0.0.1:20022:127.0.0.1:22"  # loopback on the gateway, not public
+        assert "--tls-verify-certificate" in a  # wstunnel does not verify the server cert unless told to
+        assert a[a.index("--http-upgrade-path-prefix") + 1] == "S3CRET"
+        assert "loopback :20022" in p.endpoints()["ssh"]
+    run(go())
+
+
+def test_tailscale_publishes_with_serve_and_reports_tailnet_name():
+    async def go():
+        p = agent.TailscalePath("ts", {"hostname": "agent-fra", "authkey": None})
+        p.expose = agent.parse_expose([{"name": "ssh", "target": "127.0.0.1:22", "tailnet_port": 2222}])
+        assert p.endpoints() == {"ssh": "agent-fra:2222"}
+    run(go())
+
+
+def test_tun_mode_reports_all_ports_and_skips_serve():
+    p = agent.TailscalePath("ts", {"hostname": "agent-fra", "authkey": None, "tun": True})
+    p.expose = agent.parse_expose([{"name": "ssh", "target": "127.0.0.1:22", "tailnet_port": 22}])
+    assert p.tun and list(p.endpoints()) == ["all-ports"] and p.endpoints()["all-ports"].startswith("agent-fra:")
+
+
+class GroupPath(FakePath):
+    """A FakePath in the shared-identity group; `allowed` is what its precheck reports."""
+
+    def __init__(self, name, allowed=True, **kw):
+        super().__init__(name, **kw)
+        self.group, self.allowed, self.running = "ts", allowed, False
+
+    async def precheck(self):
+        return self.allowed
+
+    async def start(self):
+        assert not any_running(self), "two pathways of one group ran at once"
+        await super().start()
+        self.running = True
+
+    async def stop(self):
+        self.running = False
+        await super().stop()
+
+
+_ALL = []
+
+
+def any_running(me):
+    return any(p.running for p in _ALL if p is not me and p.group == me.group)
+
+
+def test_working_tailscale_pathway_is_sticky_but_the_fallback_keeps_looking():
+    async def go():
+        echo, eport = await echo_server()
+        clock = Clock()
+        direct, via = GroupPath("direct", fail_start=True), GroupPath("via")
+        plain = FakePath("plain")  # no group: the wstunnel-only fallback
+        _ALL[:] = [direct, via, plain]
+        sup = make_sup([direct, via, plain], eport, clock, upgrade_interval=300, backoff_base=10)
+        await sup.tick()
+        assert sup.active is via
+        # the better pathway becomes available, but a working Tailscale pathway is left alone, however long it runs
+        direct.fail_start = False
+        starts = direct.starts
+        for _ in range(3):
+            clock.t += 1000
+            await sup.tick()
+        assert sup.active is via and via.running and direct.starts == starts
+        # it only moves when the active one actually fails
+        await via.stop()  # its tunnel dies: probes fail
+        for _ in range(3):
+            clock.t += 100
+            await sup.tick()
+        assert sup.active is not via
+        await sup.active.stop()
+        # on the wstunnel fallback it does keep looking for a better pathway
+        via2, plain2 = GroupPath("via2", fail_start=True), FakePath("plain2")
+        _ALL[:] = [via2, plain2]
+        sup2 = make_sup([via2, plain2], eport, clock, upgrade_interval=300, backoff_base=10)
+        await sup2.tick()
+        assert sup2.active is plain2
+        via2.fail_start = False
+        clock.t += 400
+        await sup2.tick()
+        assert sup2.active is via2
+        await via2.stop()
+        await plain2.stop()
+    run(go())
+
+
+def test_tailscale_via_tunnel_uses_http_proxy_env_and_helper_argv():
+    p = agent.TailscalePath("ts-wss", {"hostname": "agent-x", "authkey": None,
+                                       "via": {"url": "wss://t.example:443", "secret": "S", "sni": "t.example"}})
+    p.port, p.aux_port = 1101, 1151
+    assert p.tailscaled_env()["HTTPS_PROXY"] == "http://127.0.0.1:1151"
+    assert p.tailscaled_env()["TS_NO_LOGS_NO_SUPPORT"] == "true"
+    a = p.via_argv()
+    assert a[a.index("-L") + 1] == "http://127.0.0.1:1151" and a[-1] == "wss://t.example:443"
+    assert a[a.index("--tls-sni-override") + 1] == "t.example"
+    # a direct Tailscale pathway sets no proxy at all
+    d = agent.TailscalePath("ts", {"hostname": "agent-x", "authkey": None, "via": None})
+    assert d.tailscaled_env() is None
+
+
+def test_reachable_reports_blocked_port():
+    async def go():
+        echo, eport = await echo_server()
+        assert await agent.reachable("127.0.0.1", eport)
+        echo.close()
+        await echo.wait_closed()
+        assert not await agent.reachable("127.0.0.1", eport, timeout=1)
+    run(go())
+
+
+def test_main_loop_skips_prechecked_blocked_pathways_without_starting_them():
+    async def go():
+        echo, eport = await echo_server()
+        blocked, ok = GroupPath("direct", allowed=False), GroupPath("via")
+        _ALL[:] = [blocked, ok]
+        sup = make_sup([blocked, ok], eport, Clock())
+        await sup.tick()
+        assert sup.active is ok
+        assert blocked.starts == 0  # never started: the precheck said no
+        assert "precheck" in sup.info["direct"]["error"]
+        await ok.stop()
+    run(go())
+
+
+def test_default_expose_is_ssh_only_with_a_stable_gateway_port():
+    cfg = {"pathways": [{"name": "t", "type": "tailscale", "hostname": "box-1"},
+                        {"name": "w", "type": "wstunnel", "url": "wss://g.example", "secret": "x"}]}
+    ps = agent.build_pathways(cfg)
+    e = ps[0].expose
+    assert [(x["name"], x["target"], x["tailnet_port"]) for x in e] == [("ssh", "127.0.0.1:22", 22)]
+    assert 20000 <= e[0]["gateway_port"] <= 20099
+    assert agent.build_pathways(cfg)[1].expose[0]["gateway_port"] == e[0]["gateway_port"]  # stable
+    assert agent.build_pathways({**cfg, "expose": []})[0].expose == []  # explicit empty list publishes nothing
+
+
+def test_privileged_wstunnel_over_plain_ws_is_refused_and_via_ws_is_allowed():
+    import pytest
+    with pytest.raises(SystemExit):
+        agent.build_pathways({"pathways": [{"name": "w", "type": "wstunnel", "url": "ws://g.example:80", "secret": "x"}]})
+    ok = agent.build_pathways({"pathways": [{"name": "t", "type": "tailscale", "hostname": "h",
+                                              "via": {"url": "ws://g.example:80", "secret": "x"}}]})
+    assert "--tls-verify-certificate" not in ok[0].via_argv()  # nothing to verify on ws://
+    ok[0].aux_port = 1150
+    wss = agent.TailscalePath("t", {"hostname": "h", "via": {"url": "wss://g.example", "secret": "x"}})
+    wss.aux_port = 1151
+    assert "--tls-verify-certificate" in wss.via_argv()
+
+
+def test_untrusted_certificate_falls_back_to_unverified_unless_verify_tls_is_true():
+    async def go():
+        async def untrusted(url, sni=None, timeout=6.0):
+            return False
+        real = agent.tls_verifies
+        agent.tls_verifies = untrusted
+        try:
+            assert await agent.decide_verify("wss://g.example", {}, "p") == (False, "unverified")  # auto
+            assert await agent.decide_verify("wss://g.example", {"verify_tls": True}, "p") == (True, "verified")
+            assert await agent.decide_verify("wss://g.example", {"verify_tls": False}, "p") == (False, "unverified")
+            assert await agent.decide_verify("ws://g.example", {}, "p") == (False, None)
+            p = agent.WstunnelPath("w", {"url": "wss://g.example", "secret": "s"})
+            p.port, p.expose = 1101, []
+            got = {}
+
+            async def fake_spawn(*argv, env=None):
+                got["argv"] = list(argv)
+            p.spawn, p.alive = fake_spawn, (lambda: True)
+            await p.start()
+            assert "--tls-verify-certificate" not in got["argv"] and p.tls == "unverified"
+        finally:
+            agent.tls_verifies = real
+    run(go())
+
+
+def test_tls_verifies_is_false_for_a_self_signed_server_and_true_when_unreachable():
+    import ssl as _ssl
+    import subprocess
+    import tempfile
+
+    async def go():
+        d = tempfile.mkdtemp()
+        subprocess.run(["openssl", "req", "-x509", "-newkey", "rsa:2048", "-nodes", "-days", "1", "-subj", "/CN=x",
+                        "-keyout", d + "/k", "-out", d + "/c"], check=True, capture_output=True)
+        ctx = _ssl.SSLContext(_ssl.PROTOCOL_TLS_SERVER)
+        ctx.load_cert_chain(d + "/c", d + "/k")
+        srv = await asyncio.start_server(lambda r, w: w.close(), "127.0.0.1", 0, ssl=ctx)
+        port = srv.sockets[0].getsockname()[1]
+        assert await agent.tls_verifies(f"wss://127.0.0.1:{port}") is False
+        srv.close()
+        await srv.wait_closed()
+        assert await agent.tls_verifies(f"wss://127.0.0.1:{port}", timeout=2) is True  # nothing there
+    run(go())
+
+
+def test_env_config_builds_all_pathways_with_defaults(monkeypatch):
+    monkeypatch.setattr(agent, "can_tun", lambda: True)
+    env = {"CANARY": "100.70.1.1:6443", "TS_AUTHKEY": "k", "TS_HOSTNAME": "box", "TUNNEL_URL": "wss://t.example",
+           "TUNNEL_VIA_SECRET": "v", "TUNNEL_SECRET": "p", "TUNNEL_ALT_IPS": "203.0.113.1, 203.0.113.2"}
+    cfg = agent.config_from_env(env)
+    assert [p["name"] for p in cfg["pathways"]] == ["tailscale", "tailscale-wss", "tailscale-wss-alt1",
+                                                     "tailscale-wss-alt2", "wss-tunnel"]  # no ws-80 unless TUNNEL_WS_URL
+    assert cfg["tun"] is True and "expose" not in cfg  # default expose = ssh only
+    alt = cfg["pathways"][2]["via"]
+    assert alt["url"] == "wss://203.0.113.1:443" and alt["sni"] == "t.example"
+    withws = agent.config_from_env({**env, "TUNNEL_WS_URL": "ws://t.example:80", "TUNNEL_CANARY": "10.43.0.1:443"})
+    assert withws["pathways"][4]["name"] == "tailscale-ws-80" and withws["pathways"][5]["canary"] == "10.43.0.1:443"
+    ps = agent.build_pathways(cfg)  # and it is a valid config end to end
+    assert [x["name"] for x in ps[0].expose] == ["ssh"]
+
+
+def test_env_config_minimal_and_errors(monkeypatch):
+    import pytest
+    monkeypatch.setattr(agent, "can_tun", lambda: False)
+    cfg = agent.config_from_env({"CANARY": "h:1", "TS_AUTHKEY": "k"})
+    assert [p["name"] for p in cfg["pathways"]] == ["tailscale"] and cfg["tun"] is False
+    with pytest.raises(SystemExit):
+        agent.config_from_env({"TS_AUTHKEY": "k"})  # no canary
+    with pytest.raises(SystemExit):
+        agent.config_from_env({"CANARY": "h:1"})  # nothing to connect with
+    x = agent.config_from_env({"CANARY": "h:1", "TS_AUTHKEY": "k", "EXPOSE": "ssh=127.0.0.1:22:22,web=127.0.0.1:8080:8080:20081",
+                               "TUN": "false", "DNS": "false", "DNS_DOH": "dns.google, cloudflare-dns.com"})
+    assert x["expose"][1] == {"name": "web", "target": "127.0.0.1:8080", "tailnet_port": "8080", "gateway_port": "20081"}
+    assert x["dns"] == {"enabled": False, "doh": [{"host": "dns.google"}, {"host": "cloudflare-dns.com"}]}
+    assert agent.config_from_env({"CANARY": "h:1", "TS_AUTHKEY": "k", "EXPOSE": "none"})["expose"] == []

@@ -1,0 +1,104 @@
+# tunnel-agent config. Pathways are tried in order; the first healthy one wins, and better ones are
+# retried every `upgrade_interval` seconds while a worse one is active.
+
+# A homelab address:port that must be reachable for a pathway to count as healthy (tests the whole path,
+# not just "the process is running"). Pick something that is always up: the k3s API on a tag:k3s node.
+canary: "100.64.0.10:6443"
+
+socks_listen: "127.0.0.1:1080"    # stable SOCKS5 front end: curl -x socks5h://127.0.0.1:1080 http://svc.homelab:80
+status_listen: "127.0.0.1:9099"   # GET / -> active pathway, per-pathway errors, where the exposed ports are reachable
+
+# tun: true      # real tailscale0 interface: ALL host ports reachable over the tailnet, no `expose` list needed
+                  # (needs network_mode: host, NET_ADMIN, /dev/net/tun). Default false = userspace, `expose` only.
+probe_interval: 15       # seconds between health probes of the active pathway
+fail_threshold: 2        # consecutive failed probes before failing over
+upgrade_interval: 300    # while on a fallback, retry better pathways this often
+start_timeout: 30        # how long a pathway gets to pass the canary after starting
+
+# DNS: every lookup in the container (the agent, tailscaled, wstunnel) goes to a local stub on 127.0.0.153:53 that
+# asks these DoH servers in order, then the plain servers, then the network's own resolver. Names without a dot,
+# and .local/.internal/.lan/.cluster.local/the network's search domains, go straight to the network resolver.
+# Everything here is the default; the block is only needed to change it. A DoH entry without `ips` is looked up
+# through the others first (dns.vmd1.dev and dns.848226.xyz have no `ips`: they are bootstrapped over DoH).
+# dns:
+#   enabled: true
+#   manage_resolv_conf: true    # false: run the stub but leave /etc/resolv.conf alone
+#   doh:
+#     - {host: dns.google, ips: [8.8.8.8, 8.8.4.4]}
+#     - {host: dns.vmd1.dev}
+#     - {host: dns.848226.xyz}
+#     - {host: cloudflare-dns.com, ips: [1.1.1.1, 1.0.0.1]}
+#   fallback: ["1.1.1.1", "8.8.8.8", "network"]
+
+# OUTBOUND (this server -> homelab): fixed local ports that always lead to a homelab target.
+forwards:
+  - {listen: "127.0.0.1:5432", target: "10.43.12.34:5432"}
+
+# INBOUND (homelab side -> ports on this server). Each entry is published on whichever pathway is active:
+#   Tailscale pathways (1-4) : <hostname>:<tailnet_port> on the tailnet, via `tailscale serve`
+#   wstunnel pathway (5)     : the gateway pod's LOOPBACK (private, never public); reach it with a wstunnel client
+# DEFAULT (no `expose:` key at all): just the host's sshd, 127.0.0.1:22. `expose: []` publishes nothing. The gateway
+# port is derived from the hostname (override per entry with gateway_port). With `tun: true` the Tailscale pathways
+# reach every host port and this list only matters for pathway 5.
+# `target` is dialled from inside the container: with network_mode: host, 127.0.0.1 is the server itself.
+# SECURITY: userspace tailscaled forwards ANY inbound tailnet connection to localhost, not just `expose` ports,
+# so every loopback port on this server is reachable from tailnet peers the ACL lets in. Grant the agent's tag
+# only the exposed ports (e.g. `tcp:22,8080`), never `*:*`. Verified in the lab: with an ACL of the exposed
+# ports only, an unexposed loopback port is refused.
+expose:
+  - {name: ssh,  target: "127.0.0.1:22",   tailnet_port: 22}      # this is already the default
+  - {name: web,  target: "127.0.0.1:8080", tailnet_port: 8080}
+
+# Pathways 1-4 are all the SAME tailnet device (same hostname, same state volume): only the way tailscaled
+# reaches Tailscale changes, so the device keeps its name and its `expose` ports (via `tailscale serve`) on
+# every one of them. Pathway 5 is a last resort that works without Tailscale and shows up as no device.
+pathways:
+  # 1. Native Tailscale (userspace mode): direct UDP when it can, DERP relays over 443 otherwise.
+  #    Use an ephemeral, pre-authorized, tagged key (tag:agent) so dead agents vanish from the tailnet.
+  - name: tailscale
+    type: tailscale
+    hostname: agent-example
+    authkey_file: /run/secrets/ts_authkey
+
+  # 2. Tailscale with its control-plane and DERP traffic carried through a WebSocket tunnel on 443. For
+  #    networks that block Tailscale's own hosts or protocols but allow HTTPS to ours. The `via` secret only
+  #    lets the tunnel reach *.tailscale.com:443 (gateway/restrictions.yaml), so it is low-risk.
+  - name: tailscale-wss-443
+    type: tailscale
+    hostname: agent-example
+    authkey_file: /run/secrets/ts_authkey
+    via:
+      url: "wss://tunnel.vmd1.dev:443"
+      secret_file: /run/secrets/tunnel_via_secret
+
+  # 3. Same, dialled at a different edge node IP (SNI/Host still say tunnel.vmd1.dev) in case one IP is blocked.
+  - name: tailscale-wss-alt
+    type: tailscale
+    hostname: agent-example
+    authkey_file: /run/secrets/ts_authkey
+    via:
+      url: "wss://203.0.113.10:443"            # replace with another ingress node's public IP
+      sni: tunnel.vmd1.dev
+      host_header: tunnel.vmd1.dev
+      secret_file: /run/secrets/tunnel_via_secret
+
+  # 4. Same, over plain ws on 80, optionally through an HTTP proxy (`proxy: user:pass@host:3128`). The path
+  #    secret is visible on the wire here; it can only reach tailscale.com, so that is tolerable.
+  - name: tailscale-ws-80
+    type: tailscale
+    hostname: agent-example
+    authkey_file: /run/secrets/ts_authkey
+    via:
+      url: "ws://tunnel.vmd1.dev:80"
+      secret_file: /run/secrets/tunnel_via_secret
+
+  # 5. LAST RESORT, no Tailscale at all: SOCKS5 into the homelab through the gateway, plus ssh on the gateway's
+  #    loopback (private). wss:// only (the agent refuses ws:// here) with certificate verification on. Uses the
+  #    privileged secret (gateway/restrictions.yaml). Only reached
+  #    when every Tailscale pathway above failed, e.g. the tailnet's control plane itself is unreachable.
+  - name: wss-443
+    type: wstunnel
+    canary: "10.43.0.1:443"        # a LAN/cluster address: the gateway pod cannot reach tailnet IPs
+    url: "wss://tunnel.vmd1.dev:443"
+    gateway_host: tunnel.vmd1.dev
+    secret_file: /run/secrets/tunnel_secret
