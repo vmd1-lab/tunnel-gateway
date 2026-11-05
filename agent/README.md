@@ -1,0 +1,154 @@
+# tunnel-agent
+
+A small container you run on any server, anywhere, that joins it to the homelab by whichever route the local network
+allows, in both directions:
+
+- **Outbound** (server -> homelab): a stable local SOCKS5 proxy and fixed port forwards.
+- **Inbound** (homelab -> ports on the server): over Tailscale only. With `tun: true` every host port, otherwise the `expose:` list.
+
+## Pathways (tried in this order)
+
+Pathways 1-4 are **one tailnet device** (same hostname, same state volume). Only the way `tailscaled` reaches Tailscale
+changes, so the agent keeps its name, its tailnet IP and its `expose` ports whichever one is active.
+
+| # | Pathway | Needs from the network | Inbound address |
+| :- | :--- | :--- | :--- |
+| 1 | **Tailscale**, userspace mode | Tailscale control plane + direct UDP, or DERP over 443 | `<hostname>:<tailnet_port>` |
+| 2 | **Tailscale through a wstunnel `wss://` 443 tunnel**: control plane and DERP ride the tunnel as an HTTP proxy | outbound HTTPS to the gateway | same |
+| 3 | as 2, to a **different ingress node IP** (SNI/Host unchanged) | outbound 443 to any one of six IPs | same |
+| 4 | as 2, over **plain `ws://` 80**, optionally via an HTTP proxy | outbound 80 or a proxy | same |
+| 5 | **wstunnel only**, no Tailscale: SOCKS5 into the homelab, and ssh on the gateway's loopback. `wss://` only, certificate verified | outbound 443 | gateway-loopback `:<gateway_port>`, **private**; see "SSH into the server" |
+
+Through the tunnel (2-4) traffic between the agent and the rest of the tailnet is relayed by DERP, so it is slower than
+a direct connection, and the gateway only ever carries Tailscale's own HTTPS. That is why its secret is unprivileged.
+Pathway 5 exists for when Tailscale itself cannot work (e.g. the control plane is unreachable); they use a separate,
+privileged secret.
+
+Not built: DNS tunnelling over 53 (iodine-style) as a last resort. It is slow, so it is only worth adding if you meet a
+network that blocks 443 and 80 both.
+
+How it behaves:
+
+- One pathway is active. A pathway is healthy only if a SOCKS5 `CONNECT` to the `canary` (a homelab address) succeeds
+  through it, so "tailscaled is running but the network drops its packets" counts as down.
+- After `fail_threshold` failed probes it fails over to the next pathway. Failed pathways back off 10s, 20s, ... 300s.
+- A working Tailscale pathway (1-4) is **kept** until it fails: the agent never swaps it for a "better" one. Only while on
+  the wstunnel fallback (5) does it retry better pathways every `upgrade_interval` and move back.
+- Pathways 1-4 share one node identity, so two of them cannot run at once: moving between them restarts `tailscaled`
+  (a short gap). To avoid dropping a working tunnel for nothing, the agent first checks the better pathway is
+  reachable (a TLS handshake to Tailscale's control host, or to the tunnel) and skips the switch if not.
+- The local SOCKS5 and forwards are owned by the agent, not by a pathway, so applications keep one address. Only
+  connections open at the moment of a switch are dropped.
+- `GET http://127.0.0.1:9099/` shows the active pathway, each pathway's last error and **where each exposed port is
+  reachable right now**. That address differs by pathway (tailnet name), so read it from there.
+
+## Run
+
+No config file needed: everything is environment variables (see `docker-compose.yml`, and `config_from_env` in `agent.py` for
+the full list). An optional YAML file (`config.example.yaml`, mounted at `/etc/tunnel-agent/config.yaml`) is used instead when
+it exists, for anything the variables do not cover.
+
+```bash
+cd tunnel-agent && cp docker-compose.yml compose.yml   # edit CANARY, TS_AUTHKEY, TUNNEL_*
+docker compose up -d
+curl -s localhost:9099                                 # which pathway won, tunnel URL, tls mode, DNS stats
+```
+
+Use an **ephemeral, pre-authorized, tagged** Tailscale key (`tag:agent`) so dead agents disappear from the tailnet.
+`TUN` defaults to `auto`: a real `tailscale0` when `/dev/net/tun` and `NET_ADMIN` are present, userspace otherwise.
+
+## State
+
+The only thing persisted is `tailscaled`'s state dir, `/var/lib/tailscale` (`TS_STATE_DIR`): the node key, i.e. the device's
+identity. **A volume is optional.** Without one, each container start registers a new device; with an ephemeral key the old one
+vanishes from the tailnet on its own, and the hostname stays the same (Tailscale suffixes `-1` only if the old one lingers).
+Mount a volume if you want the same tailnet IP and device across restarts, or a non-ephemeral key. Pathways 1-4 share one
+identity and one state dir. Nothing else is written, apart from `/etc/resolv.conf` (restored on exit) and `/run/tunnel-agent`.
+
+## Server side
+
+Pathway 1 needs only the tailnet. Pathways 2-5 need the gateway, a wstunnel server deployed from
+[`kubernetes/resources/projects/tunnel-gateway`](../kubernetes/resources/projects/tunnel-gateway/README.md) (Flux, `tunnel.vmd1.dev`,
+DNS-only record). The gateway's secrets are SOPS-encrypted in that directory and, for the operator, in
+`secrets/tunnel/agent-test.env.sops.json` (restored to `~/.vmd1/tunnel/agent-test.env` by `secrets/vault.sh unseal`).
+The image is built by `.github/workflows/tunnel-agent-image.yaml` (amd64 and arm64 on native runners) and published to
+`ghcr.io/vmd1/tunnel-agent` on pushes to `main`.
+
+**Still yours to do (not applied): the Tailscale ACL.** The Tailscale pathways need an auth key for `tag:agent`, and the tag does
+not exist in `tailscale/policy.hujson`. A minimal addition (ssh only; adjust the `src`):
+
+```jsonc
+"tagOwners": { "tag:agent": ["group:admin"] },
+"grants":    [ { "src": ["group:admin"], "dst": ["tag:agent"], "ip": ["tcp:22"] } ]
+// the agent's own health check (CANARY) needs a grant the other way: tag:agent -> that one host:port only
+```
+
+Without it, only the wstunnel-only pathway (5) works.
+
+## SSH into the server
+
+By default (no `expose:` in the config) the agent publishes **only the host's sshd** (`127.0.0.1:22`), nothing else.
+`expose: []` publishes nothing; a list publishes exactly what it names.
+
+- **Tailscale pathways (1-4):** the server is a tailnet device: `ssh user@<hostname>` from a Mac on the tailnet. `tun: true`
+  (needs `network_mode: host`, `NET_ADMIN`, `/dev/net/tun`; already in `docker-compose.yml`) makes every host port reachable
+  without a list, and services bound to loopback only are not.
+- **Fallback (pathway 5), Tailscale blocked on both ends:** the agent opens a reverse tunnel to the gateway. The gateway's
+  listener is bound to the **gateway pod's loopback**: not on the internet, not on the cluster network. The only way in is a
+  `wstunnel client` with a separate client secret that may only forward to that loopback range (`gateway/restrictions.yaml`):
+
+```bash
+wstunnel client --tls-verify-certificate -L tcp://2222:127.0.0.1:<gateway_port> --http-upgrade-path-prefix "$CLIENT_SECRET" wss://tunnel.vmd1.dev:443 &
+ssh -p 2222 user@127.0.0.1
+```
+
+`<gateway_port>` is shown by `curl -s localhost:9099` on the server (derived from the hostname, 20000-20099).
+
+Security notes: wstunnel does **not** verify the server certificate unless `--tls-verify-certificate` is passed. `verify_tls: auto` (the
+default) verifies when the certificate checks out and otherwise carries on unverified with a warning, so a network that re-signs TLS
+does not block the tunnel; `true` refuses instead, `false` never verifies. Status shows `tls: verified|unverified` per pathway.
+Unverified means a middlebox can read that pathway's secret and traffic: tolerable for the `via` pathways (Tailscale encrypts its
+own traffic end to end and the secret only reaches tailscale.com), but pathway 5's secret opens the homelab LAN and its SOCKS traffic
+is not otherwise encrypted, so set `verify_tls: true` on it if you would rather it fail. A privileged (non-`via`) pathway over plain `ws://` is refused at
+startup, because it would put its secret and the homelab traffic on the wire in the clear; the unprivileged `via` pathway may use
+`ws://` since Tailscale's own traffic is end-to-end encrypted. There is one gateway (a single wstunnel pod behind Traefik);
+the ingress nodes in front of it are interchangeable entry points. `curl -s localhost:9099` shows each pathway's `tunnel` URL.
+
+## DNS
+
+All DNS in the container goes through a stub on `127.0.0.153:53` (`/etc/resolv.conf` is repointed, so `tailscaled` and
+`wstunnel` use it too). Order: `dns.google`, `dns.vmd1.dev`, `dns.example.org`, `cloudflare-dns.com` over DoH (RFC 8484,
+TLS verified), then plain `1.1.1.1`, `8.8.8.8`, then the network's own resolver. A failing upstream is skipped for 30s, so a
+dead first choice costs one timeout (3s), not one per lookup. SERVFAIL/REFUSED count as failures; NXDOMAIN is an answer.
+DoH hosts without fixed IPs are looked up through the others first. Names without a dot and local suffixes (`.local`,
+`.internal`, `.lan`, `.cluster.local`, the network's `search` domains) skip DoH and go to the network resolver, since public
+resolvers cannot answer them. With `network_mode: host` the container's resolv.conf is its own copy, so the host's is untouched.
+Per-upstream counters are in the status endpoint under `dns`. Configure it with the `dns:` block in `config.example.yaml`.
+
+**Caveat:** `dns.vmd1.dev` returned HTTP 400 and `dns.example.org` HTTP 404 in testing, so they were skipped (the agent fell
+through to Cloudflare). They need to serve RFC 8484 POST at `/dns-query`, or set `path:` on the entry.
+
+## Security: the ACL is mandatory
+
+Userspace `tailscaled` forwards inbound tailnet connections to **localhost**, so any loopback port on the server is reachable
+from tailnet peers the ACL allows, not just the `expose` ones (shown in the lab). Grant the agent's tag only the exposed ports.
+
+## Status
+
+Tested in a local Docker lab (Headscale as the control plane, two wstunnel gateways, an internet-less network where only the
+agent sits), plus 26 unit tests (`python -m pytest tunnel-agent`).
+
+| Piece | State |
+| :--- | :--- |
+| Supervisor, failover, backoff, upgrade-back, SOCKS5 front end, forwards, expose validation | Unit tested, and exercised in the lab |
+| Plain wstunnel pathway (outbound, forward) | Verified in the lab (inbound reverse ports were removed: nothing is published on the gateway) |
+| Direct Tailscale as a tailnet device, both directions | Verified (Headscale, not Tailscale's own control plane) |
+| Tailscale through `HTTPS_PROXY` (pathways 2-4): control plane and DERP | **Verified** in the lab |
+| Failover Tailscale -> via -> plain tunnel, and back (via -> direct) | Verified. Fail-over ~20s; fail-back at the next `upgrade_interval` |
+| TLS verification (`verify_tls: auto`) | Verified: an untrusted certificate is detected, wstunnel without the flag connects through it and with the flag refuses; a public certificate verifies. Not tested: a re-signing corporate proxy |
+| Not run against a real `tailscaled` | `tun: true` (TUN mode) |
+| Gateway restrictions (via secret limited to `*.tailscale.com:443`, privileged port range) | Verified for the allowed and refused cases |
+| DNS stub | Unit tested (fake TLS DoH, plain and network fallbacks, cache, TC); real `dns.google` and Cloudflare verified; blackholed first upstream falls through |
+| Dockerfile | Builds, pinned and checksummed binaries (amd64 and arm64 hashes; only the host arch was built) |
+| Against Tailscale's real control plane / real blocked network | **Not tested**: the lab used Headscale. Test pathway 1 and 2 once with a real key |
+| Gateway deployment | **Not deployed**; `tag:agent` is not in `tailscale/policy.hujson` |

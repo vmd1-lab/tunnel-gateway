@@ -1,0 +1,840 @@
+#!/usr/bin/env python3
+"""tunnel-agent: reach the homelab from anywhere, over whichever pathway works.
+
+The agent runs a list of *pathways* in priority order (native Tailscale first, then WebSocket-over-TLS
+tunnels that look like ordinary HTTPS). Exactly one is active at a time. Every pathway exposes a local
+SOCKS5 proxy; the agent's own stable front end (SOCKS5 + TCP port forwards) relays to whichever is active, so
+whatever uses the agent never sees a failover except for connections that were open at that moment.
+
+A pathway is "healthy" only if a SOCKS5 CONNECT to the canary (a homelab address) succeeds through it, so
+"tailscaled is up but the network eats its packets" counts as down. Failed pathways back off exponentially;
+while running on a lower-priority pathway the agent periodically retries the better ones and switches back.
+"""
+import asyncio
+import ipaddress
+import json
+import logging
+import os
+import signal
+import ssl
+import struct
+import sys
+import socket
+import time
+import zlib
+from urllib.parse import urlparse
+
+import yaml
+
+import dnsproxy
+
+log = logging.getLogger("tunnel-agent")
+
+
+class SocksError(Exception):
+    pass
+
+
+# ---------------------------------------------------------------- SOCKS5 (CONNECT only)
+
+def encode_addr(host: str) -> bytes:
+    try:
+        ip = ipaddress.ip_address(host)
+    except ValueError:
+        raw = host.encode()
+        if len(raw) > 255:
+            raise SocksError("hostname too long")
+        return b"\x03" + bytes([len(raw)]) + raw
+    return (b"\x01" if ip.version == 4 else b"\x04") + ip.packed
+
+
+async def read_addr(r: asyncio.StreamReader, atyp: int) -> str:
+    if atyp == 1:
+        return str(ipaddress.IPv4Address(await r.readexactly(4)))
+    if atyp == 4:
+        return str(ipaddress.IPv6Address(await r.readexactly(16)))
+    if atyp == 3:
+        n = (await r.readexactly(1))[0]
+        return (await r.readexactly(n)).decode()
+    raise SocksError(f"unsupported address type {atyp}")
+
+
+async def socks5_connect(host, port, proxy, timeout=8.0):
+    """Open a TCP connection to host:port through the SOCKS5 proxy at (addr, port). Returns (reader, writer)."""
+    async def go():
+        r, w = await asyncio.open_connection(*proxy)
+        try:
+            w.write(b"\x05\x01\x00")
+            await w.drain()
+            if await r.readexactly(2) != b"\x05\x00":
+                raise SocksError("proxy refused no-auth")
+            w.write(b"\x05\x01\x00" + encode_addr(host) + struct.pack("!H", port))
+            await w.drain()
+            _, rep, _, atyp = await r.readexactly(4)
+            if rep != 0:
+                raise SocksError(f"connect {host}:{port} failed (reply {rep})")
+            await read_addr(r, atyp)
+            await r.readexactly(2)
+            return r, w
+        except BaseException:
+            w.close()
+            raise
+    try:
+        return await asyncio.wait_for(go(), timeout)
+    except asyncio.TimeoutError:
+        raise SocksError(f"connect {host}:{port} timed out") from None
+
+
+async def pipe(r, w):
+    try:
+        while data := await r.read(65536):
+            w.write(data)
+            await w.drain()
+    except (ConnectionError, asyncio.CancelledError, OSError):
+        pass
+    finally:
+        try:
+            w.close()
+        except Exception:
+            pass
+
+
+async def relay(r1, w1, r2, w2):
+    await asyncio.gather(pipe(r1, w2), pipe(r2, w1))
+
+
+# ---------------------------------------------------------------- pathways
+
+async def url_reachable(url, sni=None, timeout=6.0) -> bool:
+    u = urlparse(url)
+    tls = u.scheme in ("wss", "https")
+    return await reachable(u.hostname, u.port or (443 if tls else 80), tls=tls, sni=sni, timeout=timeout)
+
+
+async def reachable(host, port, tls=False, sni=None, timeout=6.0) -> bool:
+    """TCP connect (and TLS handshake when `tls`) to host:port. Certificates are not checked: this only asks
+    whether the network lets the connection through, which is what DPI/SNI blocking interferes with."""
+    ctx = None
+    if tls:
+        ctx = ssl.create_default_context()
+        ctx.check_hostname, ctx.verify_mode = False, ssl.CERT_NONE
+    try:
+        r, w = await asyncio.wait_for(
+            asyncio.open_connection(host, port, ssl=ctx, server_hostname=(sni or host) if tls else None), timeout)
+        w.close()
+        return True
+    except (OSError, ssl.SSLError, asyncio.TimeoutError):
+        return False
+
+
+def tls_args(url, cfg, verified=None):
+    """wstunnel does NOT verify the server certificate unless told to. `verified` is the decision from
+    decide_verify(); None means "strict unless verify_tls is false" (used where no decision was made)."""
+    if not url.startswith("wss://"):
+        return []
+    on = (cfg.get("verify_tls", True) is not False) if verified is None else verified
+    return ["--tls-verify-certificate"] if on else []
+
+
+async def tls_verifies(url, sni=None, timeout=6.0) -> bool:
+    """Does the server's certificate verify against the system roots? False only when TLS itself works but the
+    certificate is untrusted (self-signed, or a middlebox re-signing it). Unreachable counts as True: the
+    reachability precheck handles that, and a blocked network should not flip us to the weaker mode."""
+    u = urlparse(url)
+    try:
+        _, w = await asyncio.wait_for(
+            asyncio.open_connection(u.hostname, u.port or 443, ssl=ssl.create_default_context(),
+                                    server_hostname=sni or u.hostname), timeout)
+        w.close()
+        return True
+    except ssl.SSLCertVerificationError:
+        return False
+    except (OSError, asyncio.TimeoutError, ssl.SSLError):
+        return True
+
+
+async def decide_verify(url, cfg, who):
+    """verify_tls: true = always verify (fail if untrusted); false = never; auto (default) = verify when the
+    certificate checks out, otherwise carry on unverified with a warning. Returns (verify?, label)."""
+    if not url.startswith("wss://"):
+        return False, None
+    mode = cfg.get("verify_tls", "auto")
+    if mode is True or mode == "true":
+        return True, "verified"
+    if mode is False or mode == "false":
+        return False, "unverified"
+    if await tls_verifies(url, cfg.get("sni")):
+        return True, "verified"
+    log.warning("%s: the tunnel's TLS certificate is not trusted here (self-signed, or a proxy re-signing it). "
+                "Continuing UNVERIFIED: whoever is in the middle can read this pathway's secret and traffic. "
+                "Set verify_tls: true to refuse instead.", who)
+    return False, "unverified"
+
+
+class Pathway:
+    """One way of reaching the homelab. start() brings up a SOCKS5 proxy on 127.0.0.1:self.port."""
+
+    def __init__(self, name: str):
+        self.name = name
+        self.port = 0
+        self.expose: list[dict] = []  # ports on THIS machine to publish to the homelab side (see parse_expose)
+        self.canary = None  # (host, port) override of the global canary: tailnet IPs mean nothing to the gateway
+        self.group = None  # pathways in one group share a node identity and cannot run at the same time
+
+    async def precheck(self) -> bool:
+        """Cheap test that this pathway has a chance, run before it displaces a working pathway of its group."""
+        return True
+
+    async def start(self):
+        raise NotImplementedError
+
+    def endpoints(self) -> dict:
+        """Where each exposed port can be reached from the homelab side while this pathway is active."""
+        return {}
+
+    async def stop(self):
+        pass
+
+    def alive(self) -> bool:
+        return True
+
+
+class ProcPathway(Pathway):
+    def __init__(self, name):
+        super().__init__(name)
+        self.procs: list[asyncio.subprocess.Process] = []
+        self._pumps: list[asyncio.Task] = []
+
+    async def spawn(self, *argv, env=None):
+        p = await asyncio.create_subprocess_exec(
+            *argv, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.STDOUT,
+            env={**os.environ, **(env or {})})
+        self.procs.append(p)
+        self._pumps.append(asyncio.create_task(self._pump(p, os.path.basename(argv[0]))))
+        return p
+
+    async def _pump(self, p, tag):
+        async for line in p.stdout:
+            log.info("[%s/%s] %s", self.name, tag, line.decode(errors="replace").rstrip())
+
+    def alive(self):
+        return bool(self.procs) and all(p.returncode is None for p in self.procs)
+
+    async def stop(self):
+        for p in reversed(self.procs):
+            if p.returncode is None:
+                p.terminate()
+                try:
+                    await asyncio.wait_for(p.wait(), 5)
+                except asyncio.TimeoutError:
+                    p.kill()
+                    await p.wait()
+        for t in self._pumps:
+            t.cancel()
+        self.procs, self._pumps = [], []
+
+
+class TailscalePath(ProcPathway):
+    """Native Tailscale in userspace mode (no TUN or capabilities needed). Direct UDP, or DERP over 443."""
+
+    def __init__(self, name, cfg):
+        super().__init__(name)
+        self.cfg = cfg
+        self.group = "tailscale"
+        self.aux_port = 0  # local HTTP proxy port of the helper tunnel when cfg["via"] is set
+
+    def via_argv(self, verify=None):
+        """The wstunnel helper for `via:` pathways: a local HTTP proxy whose traffic leaves through the tunnel."""
+        v = self.cfg["via"]
+        argv = ["wstunnel", "client", "--no-color", "--log-lvl", v.get("log_level", "WARN"),
+                "-L", f"http://127.0.0.1:{self.aux_port}", "--http-upgrade-path-prefix", v["secret"],
+                *tls_args(v["url"], v, verify)]
+        if v.get("sni"):
+            argv += ["--tls-sni-override", v["sni"]]
+        if v.get("host_header"):
+            argv += ["-H", f"Host: {v['host_header']}"]
+        if v.get("proxy"):
+            argv += ["--http-proxy", v["proxy"]]
+        return argv + [v["url"]]
+
+    def tailscaled_env(self):
+        if not self.cfg.get("via"):
+            return None
+        proxy = f"http://127.0.0.1:{self.aux_port}"
+        # tailscaled sends its control-plane and DERP connections through HTTPS_PROXY. UDP/STUN simply fails
+        # (harmless). Log upload is switched off so the only hosts the tunnel has to reach are control and DERP.
+        return {"HTTPS_PROXY": proxy, "HTTP_PROXY": proxy, "TS_NO_LOGS_NO_SUPPORT": "true"}
+
+    async def precheck(self):
+        v = self.cfg.get("via")
+        if not v:
+            ls = self.cfg.get("login_server")
+            u = urlparse(ls) if ls else None
+            host = u.hostname if u else "controlplane.tailscale.com"
+            tls = (u.scheme == "https") if u else True
+            return await reachable(host, (u.port if u and u.port else (443 if tls else 80)), tls=tls)
+        if v.get("proxy"):
+            return True
+        return await url_reachable(v["url"], v.get("sni"))
+
+    async def start(self):
+        c = self.cfg
+        state = c.get("state_dir", "/var/lib/tailscale")
+        sock = f"/tmp/tailscaled-{self.name}.sock"
+        os.makedirs(state, exist_ok=True)
+        if c.get("via"):
+            verify, self.tls = await decide_verify(c["via"]["url"], c["via"], self.name)
+            await self.spawn(*self.via_argv(verify))
+            await asyncio.sleep(0.5)
+            if not self.alive():
+                raise RuntimeError("wstunnel helper exited")
+        # tun: a real tailscale0 interface (needs NET_ADMIN + /dev/net/tun, and host networking to mean the host).
+        # Then every port the host listens on is reachable on the tailnet with no `expose` list. Userspace mode
+        # (default) needs no privileges but only publishes the `expose` ports.
+        await self.spawn("tailscaled", "--tun=tailscale0" if self.tun else "--tun=userspace-networking",
+                         f"--socks5-server=127.0.0.1:{self.port}",
+                         f"--socket={sock}", f"--statedir={state}", "--port=0", env=self.tailscaled_env())
+        for _ in range(50):
+            if os.path.exists(sock):
+                break
+            if not self.alive():
+                raise RuntimeError("tailscaled exited")
+            await asyncio.sleep(0.2)
+        up = ["tailscale", f"--socket={sock}", "up", "--timeout=25s", "--accept-dns=false",
+              f"--hostname={c['hostname']}"]
+        if c.get("authkey"):
+            up.append(f"--authkey={c['authkey']}")
+        if c.get("login_server"):
+            up.append(f"--login-server={c['login_server']}")
+        if c.get("accept_routes"):
+            up.append("--accept-routes")
+        p = await asyncio.create_subprocess_exec(*up, stdout=asyncio.subprocess.PIPE,
+                                                 stderr=asyncio.subprocess.STDOUT)
+        try:
+            out, _ = await asyncio.wait_for(p.communicate(), 35)
+        except asyncio.TimeoutError:
+            p.kill()
+            raise RuntimeError("tailscale up timed out (control plane unreachable?)") from None
+        if p.returncode != 0:
+            raise RuntimeError("tailscale up failed: " + out.decode(errors="replace").strip()[-200:])
+        if self.expose and not self.tun:
+            # Userspace mode has no kernel route to local ports, so inbound tailnet connections are only
+            # delivered where `tailscale serve` says. Reset first so removed ports do not linger in the state dir.
+            await self._ts(sock, "serve", "reset")
+            for e in self.expose:
+                await self._ts(sock, "serve", "--bg", f"--tcp={e['tailnet_port']}", f"tcp://{e['target']}")
+
+    async def _ts(self, sock, *args):
+        p = await asyncio.create_subprocess_exec("tailscale", f"--socket={sock}", *args,
+                                                 stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.STDOUT)
+        try:
+            out, _ = await asyncio.wait_for(p.communicate(), 20)
+        except asyncio.TimeoutError:
+            p.kill()
+            raise RuntimeError(f"tailscale {args[0]} timed out") from None
+        if p.returncode != 0:
+            raise RuntimeError(f"tailscale {' '.join(args)} failed: " + out.decode(errors="replace").strip()[-200:])
+
+    @property
+    def tun(self):
+        return bool(self.cfg.get("tun"))
+
+    def endpoints(self):
+        if self.tun:
+            return {"all-ports": f"{self.cfg['hostname']}:<any port the host listens on>"}
+        return {e["name"]: f"{self.cfg['hostname']}:{e['tailnet_port']}" for e in self.expose}
+
+
+class WstunnelPath(ProcPathway):
+    """SOCKS5 over a WebSocket tunnel (wstunnel). Over wss:// on 443 it is indistinguishable from HTTPS to
+    anything that is not terminating TLS; the secret path prefix is the credential."""
+
+    def __init__(self, name, cfg):
+        super().__init__(name)
+        self.cfg = cfg
+
+    async def start(self):
+        c = self.cfg
+        argv = ["wstunnel", "client", "--no-color", "--log-lvl", c.get("log_level", "WARN"),
+                "-L", f"socks5://127.0.0.1:{self.port}", "--http-upgrade-path-prefix", c["secret"]]
+        for e in self.expose:
+            # Reverse tunnel bound to the gateway pod's LOOPBACK, never public: reach it with a `wstunnel client`
+            # holding the separate client secret. The port must be in this agent's slice on the gateway.
+            argv += ["-R", f"tcp://127.0.0.1:{e['gateway_port']}:{e['target']}"]
+        verify, self.tls = await decide_verify(c["url"], c, self.name)
+        argv += tls_args(c["url"], c, verify)
+        if c.get("sni"):
+            argv += ["--tls-sni-override", c["sni"]]
+        if c.get("host_header"):
+            argv += ["-H", f"Host: {c['host_header']}"]
+        if c.get("proxy"):
+            argv += ["--http-proxy", c["proxy"]]
+        argv.append(c["url"])
+        await self.spawn(*argv)
+        await asyncio.sleep(0.5)
+        if not self.alive():
+            raise RuntimeError("wstunnel exited")
+
+    async def precheck(self):
+        if self.cfg.get("proxy"):
+            return True
+        return await url_reachable(self.cfg["url"], self.cfg.get("sni"))
+
+    def endpoints(self):
+        gw = self.cfg.get("gateway_host", "<gateway>")
+        return {e["name"]: f"{gw} loopback :{e['gateway_port']} (private: wstunnel client + client secret)"
+                for e in self.expose}
+
+
+# ---------------------------------------------------------------- supervisor
+
+class Supervisor:
+    def __init__(self, pathways, canary, probe_interval=15, fail_threshold=2, upgrade_interval=300,
+                 start_timeout=30, probe_timeout=6, backoff_base=10, backoff_max=300, start_poll=1.0,
+                 clock=time.monotonic):
+        self.start_poll = start_poll
+        self.pathways = pathways
+        self.canary = canary
+        self.probe_interval = probe_interval
+        self.fail_threshold = fail_threshold
+        self.upgrade_interval = upgrade_interval
+        self.start_timeout = start_timeout
+        self.probe_timeout = probe_timeout
+        self.backoff_base = backoff_base
+        self.backoff_max = backoff_max
+        self.clock = clock
+        self.active: Pathway | None = None
+        self.fails = 0
+        self.since = clock()
+        self.last_upgrade_try = clock()
+        self.info = {p.name: {"state": "idle", "error": None, "failures": 0, "retry_at": 0.0} for p in pathways}
+
+    def active_port(self):
+        return self.active.port if self.active else None
+
+    async def connect(self, host, port, timeout=10.0):
+        p = self.active_port()
+        if p is None:
+            raise SocksError("no pathway is up")
+        return await socks5_connect(host, port, ("127.0.0.1", p), timeout)
+
+    async def probe(self, p) -> bool:
+        try:
+            host, port = p.canary or self.canary
+            r, w = await socks5_connect(host, port, ("127.0.0.1", p.port), self.probe_timeout)
+            w.close()
+            return True
+        except (SocksError, OSError) as e:
+            self.info[p.name]["error"] = str(e)
+            return False
+
+    def _fail(self, p, why):
+        i = self.info[p.name]
+        i["failures"] += 1
+        i["error"] = why
+        i["state"] = "failed"
+        wait = min(self.backoff_base * 2 ** (i["failures"] - 1), self.backoff_max)
+        i["retry_at"] = self.clock() + wait
+        log.warning("pathway %s failed (%s); retry in %ds", p.name, why, wait)
+
+    def _ready(self, p):
+        return self.clock() >= self.info[p.name]["retry_at"]
+
+    async def try_start(self, p) -> bool:
+        self.info[p.name]["state"] = "starting"
+        try:
+            await p.start()
+        except Exception as e:
+            await p.stop()
+            self._fail(p, str(e))
+            return False
+        loop = asyncio.get_running_loop()
+        deadline = loop.time() + self.start_timeout  # real time: the injected clock only drives backoff
+        while loop.time() < deadline:
+            if not p.alive():
+                break
+            if await self.probe(p):
+                return True
+            await asyncio.sleep(self.start_poll)
+        why = self.info[p.name]["error"] or "canary unreachable"
+        await p.stop()
+        self._fail(p, why)
+        return False
+
+    def _activate(self, p):
+        i = self.info[p.name]
+        i.update(state="active", error=None, failures=0, retry_at=0.0)
+        self.active, self.fails, self.since = p, 0, self.clock()
+        log.info("active pathway: %s", p.name)
+
+    async def tick(self):
+        if self.active:
+            ok = self.active.alive() and await self.probe(self.active)
+            if ok:
+                self.fails = 0
+            else:
+                self.fails += 1
+                if not self.active.alive() or self.fails >= self.fail_threshold:
+                    lost, self.active = self.active, None
+                    await lost.stop()
+                    self._fail(lost, self.info[lost.name]["error"] or "lost")
+        if self.active is None:
+            for p in self.pathways:
+                if not self._ready(p):
+                    continue
+                if not await p.precheck():  # seconds to find out, instead of a full start timeout
+                    self._fail(p, "precheck failed (network still blocks it)")
+                    continue
+                if await self.try_start(p):
+                    self._activate(p)
+                    return
+        elif (self.active.group is None and self.pathways.index(self.active) > 0
+              and self.clock() - self.last_upgrade_try >= self.upgrade_interval):
+            # Only a pathway outside the tailnet group (the wstunnel fallback) goes looking for something better.
+            # A working Tailscale pathway (1-4) is kept until it actually fails: switching would restart
+            # tailscaled and drop connections for no gain.
+            self.last_upgrade_try = self.clock()
+            old = self.active
+            for p in self.pathways[:self.pathways.index(old)]:
+                if not self._ready(p):
+                    continue
+                if not await p.precheck():
+                    self._fail(p, "precheck failed (network still blocks it)")
+                    continue
+                if old is not None and p.group is not None and p.group == old.group:
+                    # Same node identity: two instances cannot run side by side, so the working pathway has to
+                    # be stopped first (the precheck above is what makes that worth it).
+                    self.active = None
+                    await old.stop()
+                    self.info[old.name]["state"] = "idle"
+                    old = None
+                if await self.try_start(p):
+                    self._activate(p)
+                    if old is not None:
+                        await old.stop()
+                        self.info[old.name]["state"] = "idle"
+                    return
+
+    async def run(self):
+        while True:
+            try:
+                await self.tick()
+            except Exception:
+                log.exception("supervisor tick failed")
+            await asyncio.sleep(self.probe_interval if self.active else 2)
+
+    def status(self):
+        now = self.clock()
+        return {"active": self.active.name if self.active else None,
+                "active_for_s": int(now - self.since) if self.active else None,
+                "reachable_at": self.active.endpoints() if self.active else {},
+                "pathways": {n: {**i, "retry_in_s": max(0, int(i["retry_at"] - now)), "tunnel": self._tunnel(n), "tls": self._tls(n)}
+                             for n, i in self.info.items()}}
+
+    def _tls(self, name):
+        return getattr(next(x for x in self.pathways if x.name == name), "tls", None)
+
+    def _tunnel(self, name):
+        """The gateway URL a pathway dials (None for plain Tailscale), so status shows which tunnel host is in use."""
+        p = next(x for x in self.pathways if x.name == name)
+        c = getattr(p, "cfg", {}) or {}
+        return (c.get("via") or c).get("url")
+
+
+# ---------------------------------------------------------------- front end
+
+class FrontEnd:
+    def __init__(self, sup: Supervisor, dns=None):
+        self.sup, self.dns = sup, dns
+
+    async def _bridge(self, host, port, r, w, socks):
+        try:
+            ur, uw = await self.sup.connect(host, port)
+        except (SocksError, OSError) as e:
+            log.info("connect %s:%s failed: %s", host, port, e)
+            if socks:
+                w.write(b"\x05\x04\x00\x01\x00\x00\x00\x00\x00\x00")
+                await w.drain()
+            w.close()
+            return
+        if socks:
+            w.write(b"\x05\x00\x00\x01\x00\x00\x00\x00\x00\x00")
+            await w.drain()
+        await relay(r, w, ur, uw)
+
+    async def socks(self, r, w):
+        try:
+            n = (await r.readexactly(2))[1]
+            await r.readexactly(n)
+            w.write(b"\x05\x00")
+            _, cmd, _, atyp = await r.readexactly(4)
+            host = await read_addr(r, atyp)
+            port = struct.unpack("!H", await r.readexactly(2))[0]
+            if cmd != 1:
+                w.write(b"\x05\x07\x00\x01\x00\x00\x00\x00\x00\x00")
+                w.close()
+                return
+        except (asyncio.IncompleteReadError, SocksError, OSError):
+            w.close()
+            return
+        await self._bridge(host, port, r, w, True)
+
+    def forward(self, host, port):
+        async def handler(r, w):
+            await self._bridge(host, port, r, w, False)
+        return handler
+
+    async def status(self, r, w):
+        try:
+            await r.readuntil(b"\r\n\r\n")
+        except (asyncio.IncompleteReadError, asyncio.LimitOverrunError, OSError):
+            w.close()
+            return
+        st = self.sup.status()
+        if self.dns:
+            st["dns"] = self.dns.status()
+        body = json.dumps(st, indent=2).encode()
+        w.write(b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nConnection: close\r\n"
+                b"Content-Length: " + str(len(body)).encode() + b"\r\n\r\n" + body)
+        await w.drain()
+        w.close()
+
+
+def split_hostport(s):
+    host, _, port = s.rpartition(":")
+    return host.strip("[]"), int(port)
+
+
+def read_secret(d, key):
+    """Secrets come from `<key>_file` (Docker/Kubernetes secrets) or the literal `<key>`; env vars expand."""
+    if d.get(f"{key}_file"):
+        return open(d[f"{key}_file"]).read().strip()
+    v = d.get(key)
+    return os.path.expandvars(v) if isinstance(v, str) else v
+
+
+def parse_expose(items):
+    """Validate the `expose:` list: each entry publishes one local TCP port to the homelab side."""
+    seen_names, seen_tn, seen_gw, out = set(), set(), set(), []
+    for e in items or []:
+        for k in ("name", "target", "tailnet_port"):
+            if k not in e:
+                raise SystemExit(f"expose entry {e!r} is missing {k!r}")
+        split_hostport(e["target"])  # raises on a malformed target
+        for val, seen, label in ((e["name"], seen_names, "name"), (e["tailnet_port"], seen_tn, "tailnet_port"),
+                                 (e.get("gateway_port"), seen_gw, "gateway_port")):
+            if val is None:
+                continue
+            if val in seen:
+                raise SystemExit(f"expose: duplicate {label} {val!r}")
+            seen.add(val)
+        out.append({**e, "tailnet_port": int(e["tailnet_port"]),
+                    **({"gateway_port": int(e["gateway_port"])} if "gateway_port" in e else {})})
+    return out
+
+
+DEFAULT_EXPOSE = [{"name": "ssh", "target": "127.0.0.1:22", "tailnet_port": 22}]
+
+
+def default_gateway_port(hostname):
+    """A stable port in this agent's 20000..20099 slice, derived from its hostname (override with gateway_port)."""
+    return 20000 + zlib.crc32(hostname.encode()) % 100
+
+
+def build_pathways(cfg):
+    out = []
+    # No `expose:` key = just the host's sshd. `expose: []` publishes nothing. Otherwise exactly what is listed.
+    expose = parse_expose(DEFAULT_EXPOSE if "expose" not in cfg else cfg["expose"])
+    host = cfg.get("hostname") or next((p["hostname"] for p in cfg["pathways"] if p.get("hostname")), None) \
+        or socket.gethostname()
+    expose = [{**e, "gateway_port": e.get("gateway_port", default_gateway_port(host))} for e in expose]
+    for p in cfg["pathways"]:
+        kind, name = p["type"], p["name"]
+        if kind == "tailscale":
+            via = {**p["via"], "secret": read_secret(p["via"], "secret")} if p.get("via") else None
+            out.append(TailscalePath(name, {"tun": cfg.get("tun", False), **p, "authkey": read_secret(p, "authkey"), "via": via}))
+        elif kind == "wstunnel":
+            if not p["url"].startswith("wss://"):
+                raise SystemExit(f"pathway {name}: the privileged wstunnel pathway must be wss:// (a ws:// link "
+                                 "exposes its secret and the homelab traffic to anyone on the path)")
+            out.append(WstunnelPath(name, {**p, "secret": read_secret(p, "secret")}))
+        else:
+            raise SystemExit(f"unknown pathway type {kind!r}")
+    base = int(cfg.get("backend_base_port", 1100))
+    for i, p in enumerate(out):
+        p.port = base + i
+        p.expose = expose
+        if cfg["pathways"][i].get("canary"):
+            p.canary = split_hostport(cfg["pathways"][i]["canary"])
+        if isinstance(p, TailscalePath):
+            p.aux_port = base + 50 + i
+    return out
+
+
+def can_tun():
+    """TUN mode needs /dev/net/tun and CAP_NET_ADMIN (bit 12 of the effective capability set)."""
+    try:
+        cap = next(int(ln.split()[1], 16) for ln in open("/proc/self/status") if ln.startswith("CapEff:"))
+        return os.path.exists("/dev/net/tun") and bool(cap >> 12 & 1)
+    except (OSError, StopIteration, ValueError):
+        return False
+
+
+def truthy(v):
+    return str(v).strip().lower() in ("1", "true", "yes", "on")
+
+
+def config_from_env(env):
+    """The whole config from environment variables, for `docker compose` with no config file:
+
+      CANARY            homelab host:port used as the health check (required)
+      TS_AUTHKEY[_FILE] Tailscale auth key (use an ephemeral, tagged one)
+      TS_HOSTNAME       tailnet device name (default: this machine's hostname)
+      TS_LOGIN_SERVER   optional, for Headscale
+      TUNNEL_URL        wss://gateway[:443]: enables pathways 2-4 (needs TUNNEL_VIA_SECRET) and 5 (TUNNEL_SECRET)
+      TUNNEL_VIA_SECRET[_FILE], TUNNEL_SECRET[_FILE]
+      TUNNEL_ALT_IPS    comma list of other gateway IPs: one extra pathway each, SNI/Host kept
+      TUNNEL_WS_URL     plain ws:// URL for the via-ws pathway (off unless set: ingresses often redirect :80 to https)
+      TUNNEL_CANARY     health-check address for the wstunnel-only pathway; must be reachable FROM THE GATEWAY (a LAN or
+                        cluster address such as 10.43.0.1:443), unlike CANARY, which is dialled through Tailscale
+      TUN               auto (default: on when /dev/net/tun and NET_ADMIN exist) | true | false
+      EXPOSE            default ssh only; "name=host:port:tailnet_port[:gateway_port],..."; "none" publishes nothing
+      VERIFY_TLS        auto (default) | true | false
+      DNS               true (default) | false;  DNS_DOH: comma list of DoH hosts replacing the defaults
+      TS_STATE_DIR      default /var/lib/tailscale (a volume there is optional, see README)
+      SOCKS_LISTEN, STATUS_LISTEN, UPGRADE_INTERVAL, PROBE_INTERVAL, LOG_LEVEL
+    """
+    def get(k, default=None):
+        if env.get(k + "_FILE"):
+            return open(env[k + "_FILE"]).read().strip()
+        return env.get(k, default) or default
+
+    if not get("CANARY"):
+        raise SystemExit("CANARY is required: a homelab host:port that must be reachable for a pathway to count as up")
+    tun = get("TUN", "auto")
+    tun = can_tun() if tun == "auto" else truthy(tun)
+    verify = get("VERIFY_TLS", "auto")
+    verify = verify if verify == "auto" else truthy(verify)
+    host = get("TS_HOSTNAME") or socket.gethostname()
+    base = {"hostname": host, "state_dir": get("TS_STATE_DIR", "/var/lib/tailscale")}
+    if get("TS_AUTHKEY"):
+        base["authkey"] = get("TS_AUTHKEY")
+    if get("TS_LOGIN_SERVER"):
+        base["login_server"] = get("TS_LOGIN_SERVER")
+    paths = []
+    if base.get("authkey"):
+        paths.append({"name": "tailscale", "type": "tailscale", **base})
+    url, via, priv = get("TUNNEL_URL"), get("TUNNEL_VIA_SECRET"), get("TUNNEL_SECRET")
+    if url:
+        u = urlparse(url)
+        gw = u.hostname
+        if via and base.get("authkey"):
+            paths.append({"name": "tailscale-wss", "type": "tailscale", **base,
+                          "via": {"url": url, "secret": via, "verify_tls": verify}})
+            for i, ip in enumerate(x.strip() for x in (get("TUNNEL_ALT_IPS") or "").split(",") if x.strip()):
+                paths.append({"name": f"tailscale-wss-alt{i + 1}", "type": "tailscale", **base,
+                              "via": {"url": f"wss://{ip}:{u.port or 443}", "sni": gw, "host_header": gw,
+                                      "secret": via, "verify_tls": verify}})
+            if get("TUNNEL_WS_URL"):  # opt-in: many ingresses redirect port 80 to https, which breaks ws://
+                paths.append({"name": "tailscale-ws-80", "type": "tailscale", **base,
+                              "via": {"url": get("TUNNEL_WS_URL"), "secret": via}})
+        if priv:
+            wp = {"name": "wss-tunnel", "type": "wstunnel", "url": url, "gateway_host": gw,
+                  "secret": priv, "verify_tls": verify}
+            if get("TUNNEL_CANARY"):  # an address the GATEWAY can reach (LAN/cluster): it has no route to tailnet IPs
+                wp["canary"] = get("TUNNEL_CANARY")
+            paths.append(wp)
+    if not paths:
+        raise SystemExit("nothing to connect with: set TS_AUTHKEY and/or TUNNEL_URL + TUNNEL_SECRET")
+    cfg = {"canary": get("CANARY"), "tun": tun, "pathways": paths,
+           "socks_listen": get("SOCKS_LISTEN", "127.0.0.1:1080"), "status_listen": get("STATUS_LISTEN", "127.0.0.1:9099"),
+           "hostname": host}
+    for k, name in (("UPGRADE_INTERVAL", "upgrade_interval"), ("PROBE_INTERVAL", "probe_interval")):
+        if get(k):
+            cfg[name] = int(get(k))
+    ex = get("EXPOSE")
+    if ex:
+        cfg["expose"] = [] if ex == "none" else [dict(zip(("name", "target", "tailnet_port", "gateway_port"),
+                                                          (n, f"{h}:{p}", tp, *gp)))
+                                                  for n, rest in (x.split("=", 1) for x in ex.split(","))
+                                                  for h, p, tp, *gp in [rest.split(":")]]
+    dns = {}
+    if not truthy(get("DNS", "true")):
+        dns["enabled"] = False
+    if get("DNS_DOH"):
+        dns["doh"] = [{"host": h.strip()} for h in get("DNS_DOH").split(",") if h.strip()]
+    if dns:
+        cfg["dns"] = dns
+    return cfg
+
+
+async def start_dns(cfg):
+    """DoH-first resolver for everything in the container, including tailscaled and wstunnel."""
+    dcfg = {**dnsproxy.DEFAULT_DNS, **(cfg.get("dns") or {})}
+    if not dcfg.get("enabled", True):
+        return None, False
+    host, port = dnsproxy.parse_hostport(dcfg["listen"])
+    network, search = [], []
+    managed = bool(dcfg.get("manage_resolv_conf", True))
+    if managed:
+        try:
+            network, search = dnsproxy.install_resolv(host)
+        except OSError as e:
+            log.warning("dns: cannot manage /etc/resolv.conf (%s); the stub runs but applications bypass it", e)
+            managed = False
+    if not managed:
+        network, search, _ = dnsproxy.read_resolv(dnsproxy.RESOLV)
+    stub = dnsproxy.DnsStub(dcfg, network_servers=network, local_suffixes_extra=search)
+    try:
+        await stub.start(host, port)
+    except OSError as e:
+        if managed:
+            dnsproxy.restore_resolv()
+        log.error("dns: cannot listen on %s:%s (%s); DNS left as it was", host, port, e)
+        return None, False
+    log.info("dns: stub on %s:%s, order %s", host, port, ", ".join(u.name for u in stub.upstreams))
+    return stub, managed
+
+
+async def amain(cfg):
+    dns, dns_managed = await start_dns(cfg)
+    pathways = build_pathways(cfg)
+    sup = Supervisor(pathways, split_hostport(cfg["canary"]),
+                     **{k: cfg[k] for k in ("probe_interval", "fail_threshold", "upgrade_interval", "start_timeout")
+                        if k in cfg})
+    fe = FrontEnd(sup, dns)
+    servers = [await asyncio.start_server(fe.socks, *split_hostport(cfg.get("socks_listen", "127.0.0.1:1080"))),
+               await asyncio.start_server(fe.status, *split_hostport(cfg.get("status_listen", "127.0.0.1:9099")))]
+    for f in cfg.get("forwards", []):
+        servers.append(await asyncio.start_server(fe.forward(*split_hostport(f["target"])),
+                                                  *split_hostport(f["listen"])))
+    stop = asyncio.Event()
+    loop = asyncio.get_running_loop()
+    for s in (signal.SIGINT, signal.SIGTERM):
+        loop.add_signal_handler(s, stop.set)
+    task = asyncio.create_task(sup.run())
+    await stop.wait()
+    task.cancel()
+    for s in servers:
+        s.close()
+    for p in pathways:
+        await p.stop()
+    if dns:
+        dns.stop()
+        if dns_managed:
+            dnsproxy.restore_resolv()
+
+
+def main():
+    logging.basicConfig(level=os.environ.get("LOG_LEVEL", "INFO"), format="%(asctime)s %(levelname)s %(message)s")
+    path = sys.argv[1] if len(sys.argv) > 1 else os.environ.get("AGENT_CONFIG", "/etc/tunnel-agent/config.yaml")
+    if os.path.isfile(path):  # an optional YAML file wins; with none, everything comes from environment variables
+        with open(path) as f:
+            cfg = yaml.safe_load(f)
+    else:
+        cfg = config_from_env(os.environ)
+    asyncio.run(amain(cfg))
+
+
+if __name__ == "__main__":
+    main()

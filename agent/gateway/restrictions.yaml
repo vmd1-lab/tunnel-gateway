@@ -1,0 +1,50 @@
+# wstunnel server restrictions: deny by default; one block per agent, keyed by its secret path prefix.
+# Passed with: wstunnel server --restrict-config /etc/wstunnel/restrictions.yaml ws://0.0.0.0:8080
+#
+# UNTESTED against a live server: wstunnel's matching of SOCKS5 destinations (host vs cidr) should be checked
+# after deploying, with a connection to an address that must be refused.
+restrictions:
+  # Unprivileged: the secret used by the `via:` pathways. The tunnel can only carry Tailscale's own control-plane
+  # and DERP connections (HTTPS to *.tailscale.com). No reverse tunnels, and nothing inside the homelab.
+  - name: agent-example-via-tailscale
+    description: HTTPS to Tailscale control and DERP hosts only.
+    match:
+      - !PathPrefix "^REPLACE_WITH_AGENT_VIA_SECRET$"
+    allow:
+      - !Tunnel
+        protocol: [Tcp]
+        port: [443]
+        host: '^([a-z0-9-]+\.)*tailscale\.(com|io)$'
+        cidr: [0.0.0.0/0, "::/0"]
+
+  # Privileged, last-resort pathway (wss:// ONLY: the agent refuses ws:// for this secret): homelab access and
+  # inbound ssh, without Tailscale.
+  - name: agent-example
+    description: Outbound to the homelab LAN and cluster ranges; inbound only on this agent's slice, bound to the gateway's loopback.
+    match:
+      - !PathPrefix "^REPLACE_WITH_AGENT_SECRET$"
+    allow:
+      - !Tunnel
+        protocol: [Tcp]
+        cidr:
+          - 192.168.0.0/16   # uk-home LAN (adjust to network/uk-home/site-info.md)
+          - 10.42.0.0/16     # pod CIDR
+          - 10.43.0.0/16     # service CIDR
+      - !ReverseTunnel
+        protocol: [Tcp]
+        port:
+          - 20000..20099     # this agent's slice. The agent binds it to the gateway pod's LOOPBACK: never public.
+
+  # Your own client (e.g. the Mac), for when Tailscale is blocked there: it may only open a forward to the agents'
+  # loopback ports inside the gateway pod, which is how you ssh to an agent without anything being published
+  # to the internet. One secret per client so it can be revoked on its own. Use wss:// only.
+  - name: client-mac
+    description: Forward to agent ports on the gateway's own loopback, nothing else.
+    match:
+      - !PathPrefix "^REPLACE_WITH_CLIENT_SECRET$"
+    allow:
+      - !Tunnel
+        protocol: [Tcp]
+        port: [20000..20099]
+        host: '^(localhost|127\\.0\\.0\\.1)$'
+        cidr: [127.0.0.0/8]
