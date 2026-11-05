@@ -10,7 +10,9 @@ services:
       TUNNEL_CANARY: "10.43.0.10:53"              # for the wstunnel fallback: the cluster DNS service (TCP), always up, reachable from the gateway pod
       TS_AUTHKEY: tskey-auth-...                  # ephemeral, pre-authorized, tag:agent
       TS_HOSTNAME: my-server                      # optional; default is the machine's hostname
-      TUNNEL_URL: wss://tunnel.vmd1.dev           # optional: enables the fallbacks below
+      TUNNEL_URL: wss://tunnel-0.vmd1.dev,wss://tunnel-1.vmd1.dev   # optional: enables the fallbacks below
+      # The gateway settings are issued per agent by the cluster: `scripts/agent-env.sh <name> > agent.env`, then use
+      # `env_file: [agent.env]` instead of the next lines. (TUNNEL_URL may list several gateways: first preferred, rest failover.)
       TUNNEL_VIA_SECRET: ...                      # Tailscale-over-wstunnel (unprivileged: only reaches tailscale.com)
       TUNNEL_SECRET: ...                          # last-resort wstunnel-only pathway (privileged)
       # TUNNEL_ALT_IPS: 203.0.113.10,203.0.113.11  # other ingress IPs to try if one is blocked

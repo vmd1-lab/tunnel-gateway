@@ -691,7 +691,9 @@ def config_from_env(env):
       TS_AUTHKEY[_FILE] Tailscale auth key (use an ephemeral, tagged one)
       TS_HOSTNAME       tailnet device name (default: this machine's hostname)
       TS_LOGIN_SERVER   optional, for Headscale
-      TUNNEL_URL        wss://gateway[:443]: enables pathways 2-4 (needs TUNNEL_VIA_SECRET) and 5 (TUNNEL_SECRET)
+      TUNNEL_URL        wss://gateway[:443][,wss://failover...]: enables pathways 2-4 (needs TUNNEL_VIA_SECRET) and 5
+                        (TUNNEL_SECRET); with several, pathway 5 is tried on each in order and returns to the first
+      TUNNEL_VIA_URL    gateway for pathways 2-4 (default: the first TUNNEL_URL); any replica works for them
       TUNNEL_VIA_SECRET[_FILE], TUNNEL_SECRET[_FILE]
       TUNNEL_ALT_IPS    comma list of other gateway IPs: one extra pathway each, SNI/Host kept
       TUNNEL_WS_URL     plain ws:// URL for the via-ws pathway (off unless set: ingresses often redirect :80 to https)
@@ -724,7 +726,11 @@ def config_from_env(env):
     paths = []
     if base.get("authkey"):
         paths.append({"name": "tailscale", "type": "tailscale", **base})
-    url, via, priv = get("TUNNEL_URL"), get("TUNNEL_VIA_SECRET"), get("TUNNEL_SECRET")
+    # TUNNEL_URL may list several gateways (comma separated): the first is preferred, the rest are failovers for the
+    # wstunnel-only pathway. The Tailscale-over-wstunnel pathways are stateless and use TUNNEL_VIA_URL (default: the first).
+    urls = [x.strip() for x in (get("TUNNEL_URL") or "").split(",") if x.strip()]
+    url = get("TUNNEL_VIA_URL") or (urls[0] if urls else None)
+    via, priv = get("TUNNEL_VIA_SECRET"), get("TUNNEL_SECRET")
     if url:
         u = urlparse(url)
         gw = u.hostname
@@ -738,9 +744,10 @@ def config_from_env(env):
             if get("TUNNEL_WS_URL"):  # opt-in: many ingresses redirect port 80 to https, which breaks ws://
                 paths.append({"name": "tailscale-ws-80", "type": "tailscale", **base,
                               "via": {"url": get("TUNNEL_WS_URL"), "secret": via}})
-        if priv:
-            wp = {"name": "wss-tunnel", "type": "wstunnel", "url": url, "gateway_host": gw,
-                  "secret": priv, "verify_tls": verify}
+    if priv:
+        for i, gurl in enumerate(urls or ([url] if url else [])):
+            wp = {"name": "wss-tunnel" if i == 0 else f"wss-tunnel-{i + 1}", "type": "wstunnel", "url": gurl,
+                  "gateway_host": urlparse(gurl).hostname, "secret": priv, "verify_tls": verify}
             if get("TUNNEL_CANARY"):  # an address the GATEWAY can reach (LAN/cluster): it has no route to tailnet IPs
                 wp["canary"] = get("TUNNEL_CANARY")
             paths.append(wp)

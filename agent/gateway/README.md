@@ -1,23 +1,15 @@
 # Gateway (server side of the wstunnel pathways)
 
-One wstunnel server inside the cluster, reachable from the agent only:
+The gateway is deployed from [`kubernetes/resources/projects/tunnel-gateway`](../../kubernetes/resources/projects/tunnel-gateway/README.md):
+two wstunnel replicas behind Traefik, driven by `TunnelAgent` objects (one per server) that a controller turns into per-agent credentials
+and the gateway's restrictions. See that README for how it works and how to add, revoke and rotate an agent.
 
-- **From the agent:** Traefik IngressRoute for `tunnel.vmd1.dev` (entrypoints `websecure` and `web`) forwards to the
-   wstunnel Service on plain `ws://:8080`. Traefik terminates TLS with the normal certificate, so on the wire it is
-   an ordinary HTTPS WebSocket on 443 of any of the ingress nodes. wstunnel's own docs warn that HTTP/2 through a
-   reverse proxy gets downgraded and buffered; the default `wss://` transport here is HTTP/1.1 WebSocket, which is fine.
+`restrictions.yaml` here is an annotated **example of what the controller renders** for one agent (it is not applied anywhere); it is
+handy for understanding what each secret can do, or for running a gateway by hand outside the cluster:
+`wstunnel server --restrict-config restrictions.yaml wss://0.0.0.0:443`.
 
-Inbound ssh through the gateway is **private**: the agent's reverse port (20000..20099) is bound to the gateway pod's
-loopback, so nothing is published to the internet or even the cluster network. The only way in is a `wstunnel client` that
-holds a client secret allowed to forward to those loopback ports (`restrictions.yaml`, block `client-mac`).
-Never `ws://` for the privileged secrets: the agent refuses it, and every `wss://` client uses `--tls-verify-certificate`
-(wstunnel does not verify the server certificate by default).
-
-**Deployed** from `kubernetes/resources/projects/tunnel-gateway` (this directory only keeps the annotated example
-`restrictions.yaml` and these notes). The encrypted production restrictions live there, as a SOPS Secret.
-
-- The `tag:agent` Tailscale ACL is not part of that change (policy changes are the operator's): see the agent README.
-- Give each agent its own secrets. There are two per agent: the *via* secret (can only reach `*.tailscale.com:443`, so a
-  leak lets someone proxy to Tailscale's hosts and nothing else) and the *agent* secret (homelab SOCKS plus that agent's
-  loopback slice), plus one client secret per person/device that connects in.
+- Inbound ssh through the gateway is **private**: an agent's reverse port is bound to the gateway pod's loopback, and only that agent's
+  client secret can forward to it.
+- Never `ws://` for the privileged secrets: the agent refuses it, and every `wss://` client uses `--tls-verify-certificate` (wstunnel does
+  not verify the server certificate by default).
 - The `via` pathways need no tailnet exposure of the gateway at all: the agent is a real tailnet device there.
