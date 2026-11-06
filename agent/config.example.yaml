@@ -68,18 +68,18 @@ pathways:
     hostname: agent-example
     authkey_file: /run/secrets/ts_authkey
     via:
-      url: "wss://tunnel.vmd1.dev:443"
+      url: "wss://coordination.vmd1.dev:443"
       secret_file: /run/secrets/tunnel_via_secret
 
-  # 3. Same, dialled at a different edge node IP (SNI/Host still say tunnel.vmd1.dev) in case one IP is blocked.
+  # 3. Same, dialled at a different edge node IP (SNI/Host still say coordination.vmd1.dev) in case one IP is blocked.
   - name: tailscale-wss-alt
     type: tailscale
     hostname: agent-example
     authkey_file: /run/secrets/ts_authkey
     via:
       url: "wss://203.0.113.10:443"            # replace with another ingress node's public IP
-      sni: tunnel.vmd1.dev
-      host_header: tunnel.vmd1.dev
+      sni: coordination.vmd1.dev
+      host_header: coordination.vmd1.dev
       secret_file: /run/secrets/tunnel_via_secret
 
   # 4. Same, over plain ws on 80, optionally through an HTTP proxy (`proxy: user:pass@host:3128`). The path
@@ -89,7 +89,7 @@ pathways:
     hostname: agent-example
     authkey_file: /run/secrets/ts_authkey
     via:
-      url: "ws://tunnel.vmd1.dev:80"
+      url: "ws://coordination.vmd1.dev:80"
       secret_file: /run/secrets/tunnel_via_secret
 
   # 5. LAST RESORT, no Tailscale at all: SOCKS5 into the homelab through the gateway, plus ssh on the gateway's
@@ -99,6 +99,6 @@ pathways:
   - name: wss-443
     type: wstunnel
     canary: "10.43.0.10:53"        # a LAN/cluster address (kube-dns over TCP): the gateway pod cannot reach tailnet IPs
-    url: "wss://tunnel.vmd1.dev:443"
-    gateway_host: tunnel.vmd1.dev
+    url: "wss://coordination.vmd1.dev:443"
+    gateway_host: coordination.vmd1.dev
     secret_file: /run/secrets/tunnel_secret
