@@ -25,6 +25,6 @@ RUN apt-get update && apt-get install -y --no-install-recommends ca-certificates
  && rm -f /tmp/ts.tgz /tmp/ws.tgz && apt-get purge -y curl && apt-get autoremove -y && rm -rf /var/lib/apt/lists/*
 WORKDIR /app
 RUN pip install pyyaml==6.0.2 h2==4.3.0
-COPY agent.py dnsproxy.py ./
+COPY agent.py autotrust.py dnsproxy.py ./
 # State (the tailnet node key) is in /var/lib/tailscale. A volume there is optional: see README.
 CMD ["python", "/app/agent.py"]
