@@ -168,5 +168,19 @@ agent sits), plus unit tests (`python -m pytest tunnel-agent kubernetes/resource
     volumes: ["./corp-ca.crt:/usr/local/share/ca-certificates/corp.crt:ro"]
 ```
 
+### Finding the CA automatically (`AUTO_TRUST_CA`, off by default)
+
+Set `AUTO_TRUST_CA=true` and the agent probes a few well-known sites at start-up (default: facebook.com, nextdns.io, instagram.com,
+x.com, youtube.com, github.com, bbc.co.uk, controlplane.tailscale.com; override with `CA_PROBE_SITES=a.com,b.com`). If at least
+`CA_PROBE_MIN_SITES` (default 2) of them present certificates that do not chain to the system roots **and** one CA signed them, that
+CA goes into a separate bundle (system roots + the CA) that **only tailscaled** reads (`SSL_CERT_FILE`). The system store, the DoH
+stub and wstunnel are unchanged. The probe sends nothing but a TLS handshake. The enrolled CA's name and SHA-256 are logged and shown
+under `auto_trust_ca` on the status endpoint.
+
+The risk is real: it trusts whoever intercepts first, and a rogue CA could impersonate Tailscale's control plane for that process.
+To enrol only a CA you know, pin it: `AUTO_TRUST_CA=sha256:<fingerprint>[,...]`. Limits: the proxy must send its CA (or an
+intermediate) in the TLS chain; one that sends only the leaf certificate (mitmproxy's default) cannot be found, so mount its CA
+instead (above). Interception of only some categories still works, since the CA only has to appear on `CA_PROBE_MIN_SITES` probes.
+
 Tested against mitmproxy in TUN mode: with the CA the direct Tailscale pathway comes up in seconds; without it only the plain
 wstunnel pathways do. The DNS stub's DoH upstreams still verify certificates, so under inspection it relies on the host's resolver.

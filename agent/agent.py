@@ -27,8 +27,10 @@ from urllib.parse import urlparse
 
 import yaml
 
+import autotrust
 import dnsproxy
 
+TRUST = {"enabled": False}  # result of autotrust.run(): which CA (if any) tailscaled additionally trusts
 log = logging.getLogger("tunnel-agent")
 
 
@@ -259,12 +261,15 @@ class TailscalePath(ProcPathway):
         return argv + [v["url"]]
 
     def tailscaled_env(self):
-        if not self.cfg.get("via"):
-            return None
-        proxy = f"http://127.0.0.1:{self.aux_port}"
-        # tailscaled sends its control-plane and DERP connections through HTTPS_PROXY. UDP/STUN simply fails
-        # (harmless). Log upload is switched off so the only hosts the tunnel has to reach are control and DERP.
-        return {"HTTPS_PROXY": proxy, "HTTP_PROXY": proxy, "TS_NO_LOGS_NO_SUPPORT": "true"}
+        env = {}
+        if TRUST.get("bundle"):  # AUTO_TRUST_CA: system roots + the interception CA, for tailscaled only (Go honours SSL_CERT_FILE)
+            env["SSL_CERT_FILE"] = TRUST["bundle"]
+        if self.cfg.get("via"):
+            proxy = f"http://127.0.0.1:{self.aux_port}"
+            # tailscaled sends its control-plane and DERP connections through HTTPS_PROXY. UDP/STUN simply fails
+            # (harmless). Log upload is switched off so the only hosts the tunnel has to reach are control and DERP.
+            env.update({"HTTPS_PROXY": proxy, "HTTP_PROXY": proxy, "TS_NO_LOGS_NO_SUPPORT": "true"})
+        return env or None
 
     async def precheck(self):
         v = self.cfg.get("via")
@@ -529,6 +534,7 @@ class Supervisor:
         return {"active": self.active.name if self.active else None,
                 "active_for_s": int(now - self.since) if self.active else None,
                 "reachable_at": self.active.endpoints() if self.active else {},
+                "auto_trust_ca": TRUST,
                 "pathways": {n: {**i, "retry_in_s": max(0, int(i["retry_at"] - now)), "tunnel": self._tunnel(n), "tls": self._tls(n)}
                              for n, i in self.info.items()}}
 
@@ -703,6 +709,10 @@ def config_from_env(env):
                         cluster address such as 10.43.0.1:443), unlike CANARY, which is dialled through Tailscale
       TUN               auto (default: on when /dev/net/tun and NET_ADMIN exist) | true | false
       EXPOSE            default ssh only; "name=host:port:tailnet_port[:gateway_port],..."; "none" publishes nothing
+      AUTO_TRUST_CA     false (default) | true | sha256:<fingerprint>[,...]: probe well-known sites at start-up and, if the network
+                        re-signs TLS, make tailscaled (only) trust that CA. A pin enrols only a CA with that fingerprint.
+                        CA_PROBE_SITES (comma list, default facebook.com, nextdns.io, ...), CA_PROBE_MIN_SITES (default 2:
+                        sites one CA must have signed, unless pinned). See autotrust.py for the risks.
       VERIFY_TLS        false (default: trust any certificate) | auto (verify if possible) | true (refuse untrusted)
       DNS               true (default) | false;  DNS_DOH: comma list of DoH hosts replacing the defaults
       TS_STATE_DIR      default /var/lib/tailscale (a volume there is optional, see README)
@@ -863,6 +873,12 @@ def main():
             cfg = yaml.safe_load(f)
     else:
         cfg = config_from_env(os.environ)
+    # Opt-in: look for a TLS-inspecting network and let tailscaled (only) trust its CA. See autotrust.py.
+    setting = cfg.get("auto_trust_ca", os.environ.get("AUTO_TRUST_CA", "false"))
+    if autotrust.parse_setting(setting)[0]:
+        sites = cfg.get("ca_probe_sites") or [x.strip() for x in os.environ.get("CA_PROBE_SITES", "").split(",") if x.strip()]
+        TRUST.update(autotrust.run(setting, sites or None,
+                                   int(cfg.get("ca_probe_min_sites") or os.environ.get("CA_PROBE_MIN_SITES") or 2)))
     asyncio.run(amain(cfg))
 
 
