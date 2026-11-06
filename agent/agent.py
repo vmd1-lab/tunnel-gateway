@@ -397,8 +397,10 @@ class WstunnelPath(ProcPathway):
 class Supervisor:
     def __init__(self, pathways, canary, probe_interval=15, fail_threshold=2, upgrade_interval=300,
                  start_timeout=30, probe_timeout=6, backoff_base=10, backoff_max=300, start_poll=1.0,
-                 clock=time.monotonic):
+                 clock=time.monotonic, memory_path=None, memory_ttl=21600, wall=time.time):
         self.start_poll = start_poll
+        self.memory_path, self.memory_ttl, self.wall = memory_path, memory_ttl, wall
+        self.remembered = self._load_memory()
         self.pathways = pathways
         self.canary = canary
         self.probe_interval = probe_interval
@@ -414,6 +416,45 @@ class Supervisor:
         self.since = clock()
         self.last_upgrade_try = clock()
         self.info = {p.name: {"state": "idle", "error": None, "failures": 0, "retry_at": 0.0} for p in pathways}
+
+    def _load_memory(self):
+        """The pathway that worked last time (and recently), so a restart does not rediscover it through slow failures."""
+        if not self.memory_path or not self.memory_ttl:
+            return None
+        try:
+            with open(self.memory_path) as f:
+                m = json.load(f)
+            if self.wall() - float(m["at"]) <= self.memory_ttl and isinstance(m["name"], str):
+                return m["name"]
+        except (OSError, ValueError, KeyError, TypeError):
+            pass
+        return None
+
+    def _remember(self, name):
+        self.remembered = name
+        if not self.memory_path or not self.memory_ttl:
+            return
+        try:
+            os.makedirs(os.path.dirname(self.memory_path), exist_ok=True)
+            with open(self.memory_path, "w") as f:
+                json.dump({"name": name, "at": self.wall()}, f)
+        except OSError as e:
+            log.debug("could not remember the pathway: %s", e)
+
+    async def _candidates(self):
+        """Pathways worth starting, best first. Every ready pathway is prechecked at the same time, so a network that blocks
+        most of them costs one precheck timeout, not one per pathway. The remembered pathway goes first."""
+        ready = [p for p in self.pathways if self._ready(p)]
+        results = await asyncio.gather(*(p.precheck() for p in ready), return_exceptions=True)
+        ok = []
+        for p, r in zip(ready, results):
+            if r is True:
+                ok.append(p)
+            else:
+                self._fail(p, "precheck failed (network still blocks it)")
+        if self.remembered:
+            ok.sort(key=lambda p: p.name != self.remembered)  # stable: the rest keep their priority order
+        return ok
 
     def active_port(self):
         return self.active.port if self.active else None
@@ -472,6 +513,7 @@ class Supervisor:
         i.update(state="active", error=None, failures=0, retry_at=0.0)
         self.active, self.fails, self.since = p, 0, self.clock()
         log.info("active pathway: %s", p.name)
+        self._remember(p.name)
 
     async def tick(self):
         if self.active:
@@ -485,12 +527,7 @@ class Supervisor:
                     await lost.stop()
                     self._fail(lost, self.info[lost.name]["error"] or "lost")
         if self.active is None:
-            for p in self.pathways:
-                if not self._ready(p):
-                    continue
-                if not await p.precheck():  # seconds to find out, instead of a full start timeout
-                    self._fail(p, "precheck failed (network still blocks it)")
-                    continue
+            for p in await self._candidates():
                 if await self.try_start(p):
                     self._activate(p)
                     return
@@ -716,6 +753,7 @@ def config_from_env(env):
       VERIFY_TLS        false (default: trust any certificate) | auto (verify if possible) | true (refuse untrusted)
       DNS               true (default) | false;  DNS_DOH: comma list of DoH hosts replacing the defaults
       TS_STATE_DIR      default /var/lib/tailscale (a volume there is optional, see README)
+      PATHWAY_MEMORY_TTL  seconds a restart starts with the pathway that worked last (default 21600; 0 = always start from the top)
       SOCKS_LISTEN, STATUS_LISTEN, UPGRADE_INTERVAL, PROBE_INTERVAL, LOG_LEVEL
     """
     def get(k, default=None):
@@ -772,6 +810,8 @@ def config_from_env(env):
     cfg = {"canary": get("CANARY"), "tun": tun, "pathways": paths,
            "socks_listen": get("SOCKS_LISTEN", "127.0.0.1:1080"), "status_listen": get("STATUS_LISTEN", "127.0.0.1:9099"),
            "hostname": host}
+    cfg["memory_path"] = os.path.join(base["state_dir"], "last-pathway.json")
+    cfg["memory_ttl"] = int(get("PATHWAY_MEMORY_TTL", 21600))
     for k, name in (("UPGRADE_INTERVAL", "upgrade_interval"), ("PROBE_INTERVAL", "probe_interval")):
         if get(k):
             cfg[name] = int(get(k))
@@ -823,7 +863,8 @@ async def amain(cfg):
     dns, dns_managed = await start_dns(cfg)
     pathways = build_pathways(cfg)
     sup = Supervisor(pathways, split_hostport(cfg["canary"]),
-                     **{k: cfg[k] for k in ("probe_interval", "fail_threshold", "upgrade_interval", "start_timeout")
+                     **{k: cfg[k] for k in ("probe_interval", "fail_threshold", "upgrade_interval", "start_timeout",
+                                  "memory_path", "memory_ttl")
                         if k in cfg})
     fe = FrontEnd(sup, dns)
     servers = [await asyncio.start_server(fe.socks, *split_hostport(cfg.get("socks_listen", "127.0.0.1:1080"))),

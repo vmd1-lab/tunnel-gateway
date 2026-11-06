@@ -184,3 +184,11 @@ instead (above). Interception of only some categories still works, since the CA 
 
 Tested against mitmproxy in TUN mode: with the CA the direct Tailscale pathway comes up in seconds; without it only the plain
 wstunnel pathways do. The DNS stub's DoH upstreams still verify certificates, so under inspection it relies on the host's resolver.
+
+## Choosing a pathway: parallel checks and a remembered winner
+
+On every (re)connect the agent runs every pathway's pre-check at the same time (a slow or black-holed endpoint no longer delays the others), then tries the pathways in their configured order. The pathway that worked last is tried first, so a network where only the third domain works connects fast on every restart. The memory lives in `last-pathway.json` in the state directory and expires after `PATHWAY_MEMORY_TTL` seconds (default 21600, 6h; 0 forgets immediately). A remembered pathway whose pre-check now fails is skipped like any other.
+
+## Cloudflare fallback (`cf-coordination.vmd1.dev`)
+
+The last `TUNNEL_VIA_URL` entry, `wss://cf-coordination.vmd1.dev`, is proxied by Cloudflare. It helps on networks that block the cluster's IPs but allow Cloudflare. It only carries the unprivileged `tailscale-wss` pathways: a reverse-tunnel request sends no response headers until something connects, which Cloudflare cuts after ~100s, so the per-replica names are never proxied. Untested against a real blocking network.
