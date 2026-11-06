@@ -68,10 +68,10 @@ identity and one state dir. Nothing else is written, apart from `/etc/resolv.con
 ## Server side
 
 Pathway 1 needs only the tailnet. Pathways 2-5 need the gateway: two wstunnel replicas deployed from
-[`kubernetes/resources/projects/tunnel-gateway`](../kubernetes/resources/projects/tunnel-gateway/README.md) (Flux; `tunnel.vmd1.dev`,
-`tunnel-0.vmd1.dev`, `tunnel-1.vmd1.dev`, DNS-only records). Nothing is configured by hand there: **one `TunnelAgent` object per
+[`kubernetes/resources/projects/tunnel-gateway`](../kubernetes/resources/projects/tunnel-gateway/README.md) (Flux; `coordination[-0|-1].<domain>` on vmd1.dev,
+example.org and example.net, DNS-only records). Nothing is configured by hand there: **one `TunnelAgent` object per
 server** (`kubernetes/resources/projects/tunnel-gateway/agents.yaml`) makes the controller issue that agent's own secrets and allow
-them on the gateway. Get the agent's environment with `scripts/agent-env.sh <name>` (add `CANARY` and `TS_AUTHKEY`), revoke it with
+them on the gateway. `TUNNEL_VIA_URL` and `TUNNEL_URL` take comma lists (one entry per domain): the agent tries them in order, as `tailscale-wss`, `tailscale-wss-2`, ... and `wss-tunnel`, `wss-tunnel-2`, ... Get the agent's environment with `scripts/agent-env.sh <name>` (add `CANARY` and `TS_AUTHKEY`), revoke it with
 `suspended: true` or by deleting the object, rotate with `rotationToken` (automatic rotation is off unless you set `rotateAfter`, because a running agent reads its credentials once; the old secrets keep
 working for 24 h). The image is built by `.github/workflows/tunnel-agent-image.yaml` (amd64 and arm64 on native runners) and published to
 `ghcr.io/vmd1/tunnel-agent` on pushes to `main`.

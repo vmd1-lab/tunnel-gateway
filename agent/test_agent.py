@@ -437,6 +437,18 @@ def test_env_config_builds_all_pathways_with_defaults(monkeypatch):
     assert [x["name"] for x in ps[0].expose] == ["ssh"]
 
 
+def test_via_url_list_adds_a_pathway_per_domain_in_order(monkeypatch):
+    monkeypatch.setattr(agent, "can_tun", lambda: False)
+    env = {"CANARY": "h:1", "TS_AUTHKEY": "k", "TUNNEL_URL": "wss://c-0.a.example,wss://c-0.b.example",
+           "TUNNEL_VIA_URL": "wss://c.a.example, wss://c.b.example,wss://c.c.example",
+           "TUNNEL_VIA_SECRET": "v", "TUNNEL_SECRET": "p"}
+    cfg = agent.config_from_env(env)
+    names = [p["name"] for p in cfg["pathways"]]
+    assert names == ["tailscale", "tailscale-wss", "tailscale-wss-2", "tailscale-wss-3", "wss-tunnel", "wss-tunnel-2"]
+    assert [p["via"]["url"] for p in cfg["pathways"] if p["name"].startswith("tailscale-wss")] == [
+        "wss://c.a.example", "wss://c.b.example", "wss://c.c.example"]
+
+
 def test_env_config_minimal_and_errors(monkeypatch):
     import pytest
     monkeypatch.setattr(agent, "can_tun", lambda: False)

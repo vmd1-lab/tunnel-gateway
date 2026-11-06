@@ -694,7 +694,8 @@ def config_from_env(env):
       TS_LOGIN_SERVER   optional, for Headscale
       TUNNEL_URL        wss://gateway[:443][,wss://failover...]: enables pathways 2-4 (needs TUNNEL_VIA_SECRET) and 5
                         (TUNNEL_SECRET); with several, pathway 5 is tried on each in order and returns to the first
-      TUNNEL_VIA_URL    gateway for pathways 2-4 (default: the first TUNNEL_URL); any replica works for them
+      TUNNEL_VIA_URL    gateway for pathways 2-4 (default: the first TUNNEL_URL); any replica works for them; a comma list
+                        is tried in order (tailscale-wss, tailscale-wss-2, ...)
       TUNNEL_VIA_SECRET[_FILE], TUNNEL_SECRET[_FILE]
       TUNNEL_ALT_IPS    comma list of other gateway IPs: one extra pathway each, SNI/Host kept
       TUNNEL_WS_URL     plain ws:// URL for the via-ws pathway (off unless set: ingresses often redirect :80 to https)
@@ -730,7 +731,8 @@ def config_from_env(env):
     # TUNNEL_URL may list several gateways (comma separated): the first is preferred, the rest are failovers for the
     # wstunnel-only pathway. The Tailscale-over-wstunnel pathways are stateless and use TUNNEL_VIA_URL (default: the first).
     urls = [x.strip() for x in (get("TUNNEL_URL") or "").split(",") if x.strip()]
-    url = get("TUNNEL_VIA_URL") or (urls[0] if urls else None)
+    vias = [x.strip() for x in (get("TUNNEL_VIA_URL") or "").split(",") if x.strip()] or urls[:1]  # a list is tried in order
+    url = vias[0] if vias else None
     via, priv = get("TUNNEL_VIA_SECRET"), get("TUNNEL_SECRET")
     if url:
         u = urlparse(url)
@@ -742,6 +744,9 @@ def config_from_env(env):
                 paths.append({"name": f"tailscale-wss-alt{i + 1}", "type": "tailscale", **base,
                               "via": {"url": f"wss://{ip}:{u.port or 443}", "sni": gw, "host_header": gw,
                                       "secret": via, "verify_tls": verify}})
+            for i, extra in enumerate(vias[1:]):  # the same pathway under another domain, for networks that block the first
+                paths.append({"name": f"tailscale-wss-{i + 2}", "type": "tailscale", **base,
+                              "via": {"url": extra, "secret": via, "verify_tls": verify}})
             if get("TUNNEL_WS_URL"):  # opt-in: many ingresses redirect port 80 to https, which breaks ws://
                 paths.append({"name": "tailscale-ws-80", "type": "tailscale", **base,
                               "via": {"url": get("TUNNEL_WS_URL"), "secret": via}})
