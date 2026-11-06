@@ -4,6 +4,7 @@ import asyncio
 import os
 import struct
 import sys
+import time
 
 sys.path.insert(0, os.path.dirname(__file__))
 import agent  # noqa: E402
@@ -480,3 +481,76 @@ def test_several_gateway_urls_make_ordered_wstunnel_pathways_and_via_uses_the_fi
     cfg = agent.config_from_env({**env, "TUNNEL_VIA_URL": "wss://tunnel.example"})
     assert cfg["pathways"][1]["via"]["url"] == "wss://tunnel.example"
     agent.build_pathways(cfg)  # and the whole thing is a valid config
+
+
+class SlowPrecheckPath(FakePath):
+    """precheck() takes `delay` seconds and then says `ok`: a network that silently drops the connection."""
+
+    def __init__(self, name, delay=0.0, ok=True, **kw):
+        super().__init__(name, **kw)
+        self.delay, self.ok = delay, ok
+
+    async def precheck(self):
+        await asyncio.sleep(self.delay)
+        return self.ok
+
+
+def test_prechecks_run_at_the_same_time_not_one_after_another():
+    async def go():
+        echo, eport = await echo_server()
+        blocked = [SlowPrecheckPath(f"b{i}", delay=0.4, ok=False) for i in range(5)]
+        good = SlowPrecheckPath("good", delay=0.1)
+        sup = make_sup(blocked + [good], eport, Clock())
+        t = time.monotonic()
+        await sup.tick()
+        took = time.monotonic() - t
+        assert sup.active is good
+        assert took < 1.2, took  # five 0.4s timeouts one by one would be 2s+
+        assert all(sup.info[b.name]["state"] == "failed" for b in blocked)
+        await good.stop()
+    run(go())
+
+
+def test_remembered_pathway_is_tried_first_and_expires(tmp_path):
+    async def go():
+        echo, eport = await echo_server()
+        mem = str(tmp_path / "state" / "last-pathway.json")
+        wall = [5000.0]
+        a, b = FakePath("ts", fail_start=True), FakePath("wss")
+        s1 = make_sup([a, b], eport, Clock(), memory_path=mem, wall=lambda: wall[0])
+        await s1.tick()
+        assert s1.active is b and a.starts == 1  # first run: top of the list fails slowly, then the fallback works
+        await b.stop()
+        a2, b2 = FakePath("ts", fail_start=True), FakePath("wss")
+        s2 = make_sup([a2, b2], eport, Clock(), memory_path=mem, wall=lambda: wall[0] + 60)
+        await s2.tick()
+        assert s2.active is b2 and a2.starts == 0  # the restart goes straight to what worked
+        await b2.stop()
+        a3, b3 = FakePath("ts", fail_start=True), FakePath("wss")
+        s3 = make_sup([a3, b3], eport, Clock(), memory_path=mem, wall=lambda: wall[0] + 99999)
+        await s3.tick()
+        assert a3.starts == 1  # too old: start from the top again
+        await b3.stop()
+        a4 = FakePath("ts", fail_start=True)
+        s4 = make_sup([a4, FakePath("wss")], eport, Clock(), memory_path=mem, memory_ttl=0, wall=lambda: wall[0] + 60)
+        await s4.tick()
+        assert a4.starts == 1  # memory off
+    run(go())
+
+
+def test_a_remembered_pathway_that_no_longer_prechecks_is_skipped(tmp_path):
+    async def go():
+        echo, eport = await echo_server()
+        mem = str(tmp_path / "m.json")
+        (tmp_path / "m.json").write_text('{"name": "wss", "at": 1000.0}')
+        a, b = FakePath("ts"), SlowPrecheckPath("wss", ok=False)  # the network changed: wss is blocked now, ts is fine
+        sup = make_sup([a, b], eport, Clock(), memory_path=mem, wall=lambda: 1001.0)
+        await sup.tick()
+        assert sup.active is a
+        await a.stop()
+    run(go())
+
+
+def test_env_config_sets_memory_path_and_ttl():
+    cfg = agent.config_from_env({"CANARY": "h:1", "TS_AUTHKEY": "k", "TS_STATE_DIR": "/s", "PATHWAY_MEMORY_TTL": "60"})
+    assert cfg["memory_path"] == "/s/last-pathway.json" and cfg["memory_ttl"] == 60
