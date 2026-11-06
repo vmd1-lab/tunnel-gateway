@@ -18,6 +18,7 @@ import os
 import signal
 import ssl
 import struct
+import subprocess
 import sys
 import socket
 import time
@@ -154,11 +155,11 @@ async def tls_verifies(url, sni=None, timeout=6.0) -> bool:
 
 
 async def decide_verify(url, cfg, who):
-    """verify_tls: true = always verify (fail if untrusted); false = never; auto (default) = verify when the
+    """verify_tls: true = always verify (fail if untrusted); false (default) = trust any certificate; auto = verify when the
     certificate checks out, otherwise carry on unverified with a warning. Returns (verify?, label)."""
     if not url.startswith("wss://"):
         return False, None
-    mode = cfg.get("verify_tls", "auto")
+    mode = cfg.get("verify_tls", "false")
     if mode is True or mode == "true":
         return True, "verified"
     if mode is False or mode == "false":
@@ -701,7 +702,7 @@ def config_from_env(env):
                         cluster address such as 10.43.0.1:443), unlike CANARY, which is dialled through Tailscale
       TUN               auto (default: on when /dev/net/tun and NET_ADMIN exist) | true | false
       EXPOSE            default ssh only; "name=host:port:tailnet_port[:gateway_port],..."; "none" publishes nothing
-      VERIFY_TLS        auto (default) | true | false
+      VERIFY_TLS        false (default: trust any certificate) | auto (verify if possible) | true (refuse untrusted)
       DNS               true (default) | false;  DNS_DOH: comma list of DoH hosts replacing the defaults
       TS_STATE_DIR      default /var/lib/tailscale (a volume there is optional, see README)
       SOCKS_LISTEN, STATUS_LISTEN, UPGRADE_INTERVAL, PROBE_INTERVAL, LOG_LEVEL
@@ -715,7 +716,7 @@ def config_from_env(env):
         raise SystemExit("CANARY is required: a homelab host:port that must be reachable for a pathway to count as up")
     tun = get("TUN", "auto")
     tun = can_tun() if tun == "auto" else truthy(tun)
-    verify = get("VERIFY_TLS", "auto")
+    verify = get("VERIFY_TLS", "false")
     verify = verify if verify == "auto" else truthy(verify)
     host = get("TS_HOSTNAME") or socket.gethostname()
     base = {"hostname": host, "state_dir": get("TS_STATE_DIR", "/var/lib/tailscale")}
@@ -832,8 +833,25 @@ async def amain(cfg):
             dnsproxy.restore_resolv()
 
 
+def install_extra_cas(directory="/usr/local/share/ca-certificates"):
+    """A TLS-inspecting corporate proxy re-signs every certificate with its own CA. Mount that CA (PEM, *.crt) into
+    this directory and it is added to the system store, which tailscaled, wstunnel and the DoH stub all read."""
+    try:
+        cas = [f for f in os.listdir(directory) if f.endswith(".crt")]
+    except OSError:
+        return
+    if not cas:
+        return
+    r = subprocess.run(["update-ca-certificates"], capture_output=True, text=True)
+    if r.returncode:
+        logging.warning("update-ca-certificates failed: %s", (r.stderr or r.stdout).strip()[:200])
+    else:
+        logging.info("trusting %d extra CA certificate(s) from %s", len(cas), directory)
+
+
 def main():
     logging.basicConfig(level=os.environ.get("LOG_LEVEL", "INFO"), format="%(asctime)s %(levelname)s %(message)s")
+    install_extra_cas()
     path = sys.argv[1] if len(sys.argv) > 1 else os.environ.get("AGENT_CONFIG", "/etc/tunnel-agent/config.yaml")
     if os.path.isfile(path):  # an optional YAML file wins; with none, everything comes from environment variables
         with open(path) as f:

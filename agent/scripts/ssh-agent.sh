@@ -11,6 +11,9 @@ set -euo pipefail
 name=${1:?usage: ssh-agent.sh <agent-name> <user> [ssh options or a command...]}
 user=${2:?usage: ssh-agent.sh <agent-name> <user> [ssh options or a command...]}
 shift 2
+for tool in kubectl wstunnel ssh; do
+  command -v "$tool" >/dev/null || { echo "$tool not found in PATH (wstunnel: https://github.com/erebe/wstunnel/releases)" >&2; exit 1; }
+done
 ns=${TUNNEL_NS:-tunnel-gateway}
 local_port=${LOCAL_PORT:-2222}
 url_fmt=${TUNNEL_CLIENT_URL_FMT:-wss://%s:443}   # %s = gateway host
@@ -32,12 +35,16 @@ for host in "${hosts[@]}"; do
   WSTUNNEL_HTTP_UPGRADE_PATH_PREFIX=$secret wstunnel client "${verify[@]}" \
     -L "tcp://127.0.0.1:$local_port:127.0.0.1:$port" "$url" >/dev/null 2>&1 &
   pid=$!
-  sleep 1
+  # The gateway opens the agent's port only while the agent's request is pending, so a first try can land in a gap: retry briefly.
   banner=
-  if { exec 3<>"/dev/tcp/127.0.0.1/$local_port"; } 2>/dev/null; then
-    read -r -t 4 banner <&3 || true
-    exec 3<&- 3>&-
-  fi
+  for _ in 1 2 3 4; do
+    sleep 1
+    if { exec 3<>"/dev/tcp/127.0.0.1/$local_port"; } 2>/dev/null; then
+      read -r -t 4 banner <&3 || true
+      exec 3<&- 3>&-
+    fi
+    [[ $banner == SSH-* ]] && break
+  done
   if [[ $banner == SSH-* ]]; then
     echo "connected through $host (agent $name, port $port)" >&2
     exec_cmd=(ssh -p "$local_port" -o HostKeyAlias="tunnel-agent-$name" "$@")

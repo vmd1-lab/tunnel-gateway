@@ -227,7 +227,8 @@ def test_wstunnel_argv_reverse_tunnel_is_loopback_and_tls_is_verified(monkeypatc
         assert a[:2] == ["wstunnel", "client"] and a[-1] == "wss://t.example:443"
         assert a[a.index("-L") + 1] == "socks5://127.0.0.1:1101"
         assert a[a.index("-R") + 1] == "tcp://127.0.0.1:20022:127.0.0.1:22"  # loopback on the gateway, not public
-        assert "--tls-verify-certificate" in a  # wstunnel does not verify the server cert unless told to
+        assert "--tls-verify-certificate" not in a  # default is to trust any certificate (VERIFY_TLS=true opts in)
+        assert "--tls-verify-certificate" in agent.tls_args("wss://t.example", {"verify_tls": True})
         assert a[a.index("--http-upgrade-path-prefix") + 1] == "S3CRET"
         assert "loopback :20022" in p.endpoints()["ssh"]
     run(go())

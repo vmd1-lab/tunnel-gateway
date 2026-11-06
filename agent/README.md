@@ -72,7 +72,7 @@ Pathway 1 needs only the tailnet. Pathways 2-5 need the gateway: two wstunnel re
 `tunnel-0.vmd1.dev`, `tunnel-1.vmd1.dev`, DNS-only records). Nothing is configured by hand there: **one `TunnelAgent` object per
 server** (`kubernetes/resources/projects/tunnel-gateway/agents.yaml`) makes the controller issue that agent's own secrets and allow
 them on the gateway. Get the agent's environment with `scripts/agent-env.sh <name>` (add `CANARY` and `TS_AUTHKEY`), revoke it with
-`suspended: true` or by deleting the object, rotate with `rotationToken` (or automatically every 90 days; the old secrets keep
+`suspended: true` or by deleting the object, rotate with `rotationToken` (automatic rotation is off unless you set `rotateAfter`, because a running agent reads its credentials once; the old secrets keep
 working for 24 h). The image is built by `.github/workflows/tunnel-agent-image.yaml` (amd64 and arm64 on native runners) and published to
 `ghcr.io/vmd1/tunnel-agent` on pushes to `main`.
 
@@ -107,9 +107,9 @@ tunnel-agent/scripts/ssh-agent.sh <agent-name> <user> [ssh options or a command]
 
 (Needs `kubectl`, `wstunnel` and `ssh` on the Mac. The port is allocated by the controller: `kubectl -n tunnel-gateway get ta`.)
 
-Security notes: wstunnel does **not** verify the server certificate unless `--tls-verify-certificate` is passed. `verify_tls: auto` (the
-default) verifies when the certificate checks out and otherwise carries on unverified with a warning, so a network that re-signs TLS
-does not block the tunnel; `true` refuses instead, `false` never verifies. Status shows `tls: verified|unverified` per pathway.
+Security notes: wstunnel does **not** verify the server certificate unless `--tls-verify-certificate` is passed. `verify_tls: false` (the
+default, `VERIFY_TLS=false`) trusts any certificate, so a network that re-signs TLS does not block the tunnel; `auto` verifies when the
+certificate checks out and otherwise carries on unverified with a warning, and `true` refuses instead. Status shows `tls: verified|unverified` per pathway.
 Unverified means a middlebox can read that pathway's secret and traffic: tolerable for the `via` pathways (Tailscale encrypts its
 own traffic end to end and the secret only reaches tailscale.com), but pathway 5's secret opens the homelab LAN and its SOCKS traffic
 is not otherwise encrypted, so set `verify_tls: true` on it if you would rather it fail. A privileged (non-`via`) pathway over plain `ws://` is refused at
@@ -151,10 +151,22 @@ agent sits), plus unit tests (`python -m pytest tunnel-agent kubernetes/resource
 | Direct Tailscale as a tailnet device, both directions | Verified (Headscale, not Tailscale's own control plane) |
 | Tailscale through `HTTPS_PROXY` (pathways 2-4): control plane and DERP | **Verified** in the lab |
 | Failover Tailscale -> via -> plain tunnel, and back (via -> direct) | Verified. Fail-over ~20s; fail-back at the next `upgrade_interval` |
-| TLS verification (`verify_tls: auto`) | Verified: an untrusted certificate is detected, wstunnel without the flag connects through it and with the flag refuses; a public certificate verifies. Not tested: a re-signing corporate proxy |
+| TLS verification (`verify_tls`) | Verified: an untrusted certificate is detected, wstunnel without the flag connects through it and with the flag refuses; a public certificate verifies. Not tested: a re-signing corporate proxy |
 | Not run against a real `tailscaled` | `tun: true` (TUN mode) |
 | Gateway restrictions (via secret limited to `*.tailscale.com:443`, privileged port range) | Verified for the allowed and refused cases |
 | DNS stub | Unit tested (fake TLS DoH, plain and network fallbacks, cache, TC); real `dns.google` and Cloudflare verified; blackholed first upstream falls through |
 | Dockerfile | Builds, pinned and checksummed binaries (amd64 and arm64 hashes; only the host arch was built) |
 | Against Tailscale's real control plane / real blocked network | **Not tested**: the lab used Headscale. Test pathway 1 and 2 once with a real key |
 | Gateway deployment | **Not deployed** (Flux applies it on merge). The controller, the rendered restrictions (real wstunnel: own port only, cross-agent denied, suspended denied, live revoke without restart) and the failover helper were tested in the lab; the manifests were only built with kustomize |
+
+## Behind a TLS-inspecting proxy
+
+`tailscaled` always verifies certificates, so trusting any certificate (the default above) is not enough for the direct and
+`tailscale-wss` pathways. Mount the proxy's CA (PEM, `*.crt`) into the container and the agent adds it to the system store at start-up:
+
+```yaml
+    volumes: ["./corp-ca.crt:/usr/local/share/ca-certificates/corp.crt:ro"]
+```
+
+Tested against mitmproxy in TUN mode: with the CA the direct Tailscale pathway comes up in seconds; without it only the plain
+wstunnel pathways do. The DNS stub's DoH upstreams still verify certificates, so under inspection it relies on the host's resolver.
