@@ -75,7 +75,7 @@ class Config:
         self.bridge_mtu = int(e.get("BRIDGE_MTU", "1100"))  # both ends; > ~1170 does not fit the 1230-byte pod MTU and the link stalls
         self.bridge_pull_policy = e.get("BRIDGE_PULL_POLICY", "")  # empty: Kubernetes' default (Always for :latest)
         self.bridge_endpoint_hosts = [h.strip() for h in e.get(
-            "BRIDGE_ENDPOINT_HOSTS", "coordination.848226.xyz,coordination.kmnet.uk,coordination.vmd1.dev").split(",") if h.strip()]
+            "BRIDGE_ENDPOINT_HOSTS", "coordination.vmd1.dev,coordination.848226.xyz,coordination.kmnet.uk").split(",") if h.strip()]
         self.pod_prefix = e.get("GATEWAY_POD_PREFIX", "tunnel-gateway")
         self.seen_resolution = int(e.get("LAST_SEEN_RESOLUTION", "300"))
 

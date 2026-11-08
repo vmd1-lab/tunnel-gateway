@@ -32,8 +32,9 @@ network at all. Not when the network blocks UDP *and* websockets.
   several MB/s. `BRIDGE_MTU` (controller) sets both ends; do not raise it above ~1170.
 - **Where the traffic enters.** `coordination.vmd1.dev` resolves to the uk-home WAN IP (the health-checked `uk-home.ingress.vmd1.dev`), so the wss tunnel enters at the lab; `coordination.848226.xyz` and
   `.kmnet.uk` enter at the edge nodes and cross to a lab node over Tailscale: the fallback. From an external vantage, UDP-in-wss through home measured ~20% faster than through an edge node.
-- **Direct UDP to home needs one router rule** (the router is not managed here): forward UDP 31820-31835 to a lab node (hades-02, `192.168.1.10`; NodePorts answer on every node). Until it exists, `BRIDGE_ENDPOINT_HOSTS`
-  lists the edge domains first and vmd1.dev (home) last; move vmd1.dev first once the rule is in, so direct UDP goes straight to the lab.
+- **Direct UDP goes straight to home.** The router forwards UDP 31820-31835 to a lab node (hades-02; NodePorts answer on every node), so `BRIDGE_ENDPOINT_HOSTS` lists `coordination.vmd1.dev` (the home WAN IP)
+  first and the edge domains after it. From an external vantage direct UDP to home measured 3.5-6.7 MB/s against 1.6-4.2 MB/s through an edge node. If home is unreachable the agent spends one 5 s handshake wait
+  on it and moves to the edge endpoints.
 
 ## Requirements
 

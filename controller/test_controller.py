@@ -334,7 +334,7 @@ def test_bridge_agent_gets_wireguard_env_status_restriction_and_three_objects():
     reconcile_bridge(k)
     d = creds(k, "srv")
     assert d["WG_ADDRESS"] == "10.99.0.2/30" and d["WG_PEER_IP"] == "10.99.0.1" and d["WG_BRIDGE_NAME"] == "srv-bridge"
-    assert d["WG_ENDPOINTS"] == "coordination.848226.xyz:31820,coordination.kmnet.uk:31820,coordination.vmd1.dev:31820"  # edge first, uk-home last
+    assert d["WG_ENDPOINTS"] == "coordination.vmd1.dev:31820,coordination.848226.xyz:31820,coordination.kmnet.uk:31820"  # uk-home first, edge as fallback
     assert d["WG_MTU"] == "1100"
     assert d["WG_TUNNEL_TARGET"] == "bridge-srv.tunnel-bridge.svc.cluster.local:51820"
     assert d["WG_PRIVATE_KEY"] == d["ID_WG_AGENT"] and c.wg_public(d["ID_WG_BRIDGE"]) == d["WG_PEER_PUBKEY"]
