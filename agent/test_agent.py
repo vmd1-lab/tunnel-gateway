@@ -672,3 +672,14 @@ def test_wireguard_needs_net_admin_and_via_variant_needs_the_tunnel(monkeypatch)
         return False
     monkeypatch.setattr(agent, "url_reachable", unreachable)
     assert run(q.precheck()) is False
+
+
+def test_wireguard_mtu_defaults_to_1100_and_can_be_set(monkeypatch):
+    monkeypatch.setattr(agent, "can_tun", lambda: False)
+    cfg = agent.config_from_env({k: v for k, v in WG_ENV.items() if k != "WG_TUNNEL_TARGET"})
+    assert cfg["pathways"][1]["mtu"] == 1100
+    assert agent.config_from_env({**WG_ENV, "WG_MTU": "1000"})["pathways"][1]["mtu"] == 1000
+    p, calls = wg_path(monkeypatch, {"a:1"})
+    run(p.start())
+    assert any(" ".join(c).startswith("ip link set wg0 mtu 1100 up") for c in calls)
+    run(p.stop())

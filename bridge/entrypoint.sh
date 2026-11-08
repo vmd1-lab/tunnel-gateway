@@ -7,7 +7,7 @@ set -eu
 
 : "${WG_PRIVATE_KEY:?}" "${WG_PEER_PUBKEY:?}" "${WG_ADDRESS:?}" "${WG_PEER_IP:?}" "${TS_AUTHKEY:?}" "${TS_HOSTNAME:?}"
 PORT="${WG_LISTEN_PORT:-51820}"
-MTU="${WG_MTU:-1280}"   # small enough for UDP carried inside a wss tunnel
+MTU="${WG_MTU:-1100}"   # pods have a 1230-byte MTU (flannel over Tailscale): a larger WireGuard MTU makes every full-size packet vanish
 
 echo 1 > /proc/sys/net/ipv4/ip_forward 2>/dev/null || sysctl -w net.ipv4.ip_forward=1 >/dev/null
 
