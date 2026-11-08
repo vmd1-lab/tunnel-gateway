@@ -25,6 +25,16 @@ network at all. Not when the network blocks UDP *and* websockets.
 `WG_PRIVATE_KEY`, `WG_PEER_PUBKEY` (the agent's), `WG_ADDRESS` (`10.99.<slot>.1/30`), `WG_PEER_IP` (`10.99.<slot>.2`), `WG_LISTEN_PORT` (51820),
 `TS_HOSTNAME`; `TS_AUTHKEY` comes from the shared Secret `bridge-authkey` in the `tunnel-bridge` namespace.
 
+## Throughput notes (measured against the live cluster)
+
+- **WireGuard MTU 1100 on both ends (the default).** Pods have a 1230-byte MTU (flannel over Tailscale), so a WireGuard packet carrying a 1200+ byte inner packet does not
+  fit: those packets vanish silently, small ones (a TCP connect) still pass, and a bulk transfer moves 0 bytes. From an external vantage: MTU 1280 and 1200 transferred nothing, 1100 gave
+  several MB/s. `BRIDGE_MTU` (controller) sets both ends; do not raise it above ~1170.
+- **Where the traffic enters.** `coordination.vmd1.dev` resolves to the uk-home WAN IP (the health-checked `uk-home.ingress.vmd1.dev`), so the wss tunnel enters at the lab; `coordination.848226.xyz` and
+  `.kmnet.uk` enter at the edge nodes and cross to a lab node over Tailscale: the fallback. From an external vantage, UDP-in-wss through home measured ~20% faster than through an edge node.
+- **Direct UDP to home needs one router rule** (the router is not managed here): forward UDP 31820-31835 to a lab node (hades-02, `192.168.1.10`; NodePorts answer on every node). Until it exists, `BRIDGE_ENDPOINT_HOSTS`
+  lists the edge domains first and vmd1.dev (home) last; move vmd1.dev first once the rule is in, so direct UDP goes straight to the lab.
+
 ## Requirements
 
 - Privileged pod (TUN device, `NET_ADMIN`) and the kernel's wireguard module on the node: the `tunnel-bridge` namespace is the one place that allows it.

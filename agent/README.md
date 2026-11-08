@@ -204,7 +204,7 @@ WireGuard address, so every port the host listens on is reachable on the bridge'
 
 `docker run` / compose: add `cap_add: [NET_ADMIN]`, nothing else for this pathway. Variables are in `config_from_env`'s docstring (`WG_PRIVATE_KEY`, `WG_PEER_PUBKEY`,
 `WG_ADDRESS`, `WG_PEER_IP`, `WG_ENDPOINTS`, `WG_TUNNEL_TARGET`, `WG_BRIDGE_NAME`, `WG_IFACE`, `WG_MTU`); the controller writes all of them.
-Limits: WireGuard inside wss is UDP over TCP (lower throughput, stalls under loss), the MTU is 1280, and a blocked network that drops both UDP and websockets still beats it.
+Limits: WireGuard inside wss is UDP over TCP (lower throughput, stalls under loss), the MTU is 1100 (anything above ~1170 does not fit the cluster's 1230-byte pod MTU and stalls the link), and a blocked network that drops both UDP and websockets still beats it.
 
 ## Choosing a pathway: parallel checks and a remembered winner
 

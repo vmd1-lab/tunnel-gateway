@@ -416,7 +416,7 @@ class WireGuardPath(ProcPathway):
         await self._run("ip", "link", "add", ifc, "type", "wireguard")
         await self._run("wg", "set", ifc, "private-key", "/dev/stdin", stdin=c["private_key"] + "\n")
         await self._run("ip", "address", "add", c["address"], "dev", ifc)
-        await self._run("ip", "link", "set", ifc, "mtu", str(c.get("mtu", 1280)), "up")
+        await self._run("ip", "link", "set", ifc, "mtu", str(c.get("mtu", 1100)), "up")
         await self._run("ip", "route", "replace", c.get("tailnet_range", "100.64.0.0/10"), "dev", ifc)
         for ep in endpoints:
             await self._run("wg", "set", ifc, "peer", c["peer_pubkey"], "endpoint", ep, "persistent-keepalive", "25",
@@ -887,7 +887,8 @@ def config_from_env(env):
                         by the controller). WG_ENDPOINTS (host:port,...) adds the direct-UDP pathway `wireguard` (tried right after
                         native Tailscale); WG_TUNNEL_TARGET (host:port the gateway dials) adds `wireguard-wss`, the same UDP inside
                         the TUNNEL_VIA_URL tunnel. Needs NET_ADMIN and the wireguard kernel module, not /dev/net/tun.
-                        WG_BRIDGE_NAME (the bridge's tailnet name, informational), WG_IFACE (wg0), WG_MTU (1280)
+                        WG_BRIDGE_NAME (the bridge's tailnet name, informational), WG_IFACE (wg0), WG_MTU (1100: full-size WireGuard packets do not
+                        survive the cluster's 1230-byte pod MTU, see tunnel-bridge/README.md)
       TUN               auto (default: on when /dev/net/tun and NET_ADMIN exist) | true | false
       EXPOSE            default ssh only; "name=host:port:tailnet_port[:gateway_port],..."; "none" publishes nothing
       AUTO_TRUST_CA     false (default) | true | sha256:<fingerprint>[,...]: probe well-known sites at start-up and, if the network
@@ -925,7 +926,7 @@ def config_from_env(env):
     if get("WG_PRIVATE_KEY") and get("WG_PEER_PUBKEY") and get("WG_ADDRESS") and get("WG_PEER_IP"):
         wg = {"type": "wireguard", "private_key": get("WG_PRIVATE_KEY"), "peer_pubkey": get("WG_PEER_PUBKEY"),
               "address": get("WG_ADDRESS"), "peer_ip": get("WG_PEER_IP"), "bridge_name": get("WG_BRIDGE_NAME") or f"{host}-bridge",
-              "iface": get("WG_IFACE", "wg0"), "mtu": int(get("WG_MTU", 1280))}
+              "iface": get("WG_IFACE", "wg0"), "mtu": int(get("WG_MTU", 1100))}
         eps = [x.strip() for x in (get("WG_ENDPOINTS") or "").split(",") if x.strip()]
         if eps:  # direct UDP is preferred over everything but native Tailscale
             paths.append({"name": "wireguard", **wg, "endpoints": eps})
