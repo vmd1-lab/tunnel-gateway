@@ -12,7 +12,8 @@ ARG TS_SHA256_arm64=e900b0e6e25023a1e504b2c237ce2a32ea0535e006f8c1a1097a49088649
 ARG WS_SHA256_amd64=512edf4e7bb64fc133522220123514868fae75b5bae4124b53e396787276aa23
 ARG WS_SHA256_arm64=148895f957a68be39e2b65d28c5f2065b9c58c4a0cfd48c560b2b3267f398464
 # ca-certificates: wss:// needs it. iptables/nftables are not needed: tailscaled runs in userspace mode.
-RUN apt-get update && apt-get install -y --no-install-recommends ca-certificates curl \
+# wireguard-tools + iproute2: the `wireguard` pathways (kernel WireGuard, needs NET_ADMIN, to the lab bridge).
+RUN apt-get update && apt-get install -y --no-install-recommends ca-certificates curl wireguard-tools iproute2 \
  && ts=TS_SHA256_${TARGETARCH}; ws=WS_SHA256_${TARGETARCH} \
  && curl -fsSL -o /tmp/ts.tgz "https://pkgs.tailscale.com/stable/tailscale_${TS_VERSION}_${TARGETARCH}.tgz" \
  && echo "$(eval echo \$$ts)  /tmp/ts.tgz" | sha256sum -c - \

@@ -185,6 +185,27 @@ instead (above). Interception of only some categories still works, since the CA 
 Tested against mitmproxy in TUN mode: with the CA the direct Tailscale pathway comes up in seconds; without it only the plain
 wstunnel pathways do. The DNS stub's DoH upstreams still verify certificates, so under inspection it relies on the host's resolver.
 
+## WireGuard to a lab bridge (two-way, every port)
+
+With `bridge: true` on the agent's `TunnelAgent` (kubernetes/resources/projects/tunnel-gateway), the controller adds `WG_*` settings to its `agent.env` and runs a
+**lab bridge** for it ([tunnel-bridge](../tunnel-bridge/README.md)): a Tailscale device in the homelab, `<agent>-bridge`, that forwards **every port** to the
+agent over WireGuard, and through which the agent reaches the tailnet (the canary and anything `tag:agent` is granted). The agent does not join the tailnet itself.
+
+Two more pathways, placed to prefer the cheapest route:
+
+| Order | Pathway | Needs from the network |
+| :--- | :--- | :--- |
+| after `tailscale` | `wireguard`: direct UDP to `coordination.<domain>:<31820+slot>` (each domain tried in turn) | outbound UDP to one of the ingress IPs |
+| after `tailscale-wss*` | `wireguard-wss[-2..]`: the same WireGuard UDP inside the `TUNNEL_VIA_URL` wss tunnel (one pathway per domain) | outbound HTTPS to the gateway |
+
+So the order is `tailscale`, `wireguard`, `tailscale-wss*`, `wireguard-wss*`, `wss-tunnel*`: direct WireGuard is tried before Tailscale-over-wstunnel. It needs
+`NET_ADMIN` (not `/dev/net/tun`) and the kernel's wireguard module; without them the pathways are skipped. Use `network_mode: host` to mean the host: the bridge forwards to the agent's
+WireGuard address, so every port the host listens on is reachable on the bridge's tailnet address. Inbound reachability is whatever the Tailscale ACL grants `tag:agent`.
+
+`docker run` / compose: add `cap_add: [NET_ADMIN]`, nothing else for this pathway. Variables are in `config_from_env`'s docstring (`WG_PRIVATE_KEY`, `WG_PEER_PUBKEY`,
+`WG_ADDRESS`, `WG_PEER_IP`, `WG_ENDPOINTS`, `WG_TUNNEL_TARGET`, `WG_BRIDGE_NAME`, `WG_IFACE`, `WG_MTU`); the controller writes all of them.
+Limits: WireGuard inside wss is UDP over TCP (lower throughput, stalls under loss), the MTU is 1280, and a blocked network that drops both UDP and websockets still beats it.
+
 ## Choosing a pathway: parallel checks and a remembered winner
 
 On every (re)connect the agent runs every pathway's pre-check at the same time (a slow or black-holed endpoint no longer delays the others), then tries the pathways in their configured order. The pathway that worked last is tried first, so a network where only the third domain works connects fast on every restart. The memory lives in `last-pathway.json` in the state directory and expires after `PATHWAY_MEMORY_TTL` seconds (default 21600, 6h; 0 forgets immediately). A remembered pathway whose pre-check now fails is skipped like any other.

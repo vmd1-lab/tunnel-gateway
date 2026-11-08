@@ -554,3 +554,121 @@ def test_a_remembered_pathway_that_no_longer_prechecks_is_skipped(tmp_path):
 def test_env_config_sets_memory_path_and_ttl():
     cfg = agent.config_from_env({"CANARY": "h:1", "TS_AUTHKEY": "k", "TS_STATE_DIR": "/s", "PATHWAY_MEMORY_TTL": "60"})
     assert cfg["memory_path"] == "/s/last-pathway.json" and cfg["memory_ttl"] == 60
+
+
+# ---------------------------------------------------------------- WireGuard to the lab bridge
+
+WG_ENV = {"CANARY": "100.70.1.1:443", "TS_AUTHKEY": "k", "TS_HOSTNAME": "box", "TUNNEL_URL": "wss://c-0.a.example",
+          "TUNNEL_VIA_URL": "wss://c.a.example,wss://c.b.example", "TUNNEL_VIA_SECRET": "v", "TUNNEL_SECRET": "p",
+          "WG_PRIVATE_KEY": "PRIV", "WG_PEER_PUBKEY": "PUB", "WG_ADDRESS": "10.99.3.2/30", "WG_PEER_IP": "10.99.3.1",
+          "WG_ENDPOINTS": "c.a.example:31823, c.b.example:31823", "WG_TUNNEL_TARGET": "bridge-box.tunnel-bridge.svc.cluster.local:51820"}
+
+
+def test_wireguard_pathways_sit_after_native_tailscale_and_after_the_tailscale_wss_ones(monkeypatch):
+    monkeypatch.setattr(agent, "can_tun", lambda: False)
+    cfg = agent.config_from_env(WG_ENV)
+    assert [p["name"] for p in cfg["pathways"]] == [
+        "tailscale", "wireguard", "tailscale-wss", "tailscale-wss-2", "wireguard-wss", "wireguard-wss-2", "wss-tunnel"]
+    direct = cfg["pathways"][1]
+    assert direct["endpoints"] == ["c.a.example:31823", "c.b.example:31823"] and direct["bridge_name"] == "box-bridge"
+    assert [p["via"]["url"] for p in cfg["pathways"] if p["name"].startswith("wireguard-wss")] == ["wss://c.a.example", "wss://c.b.example"]
+    ps = agent.build_pathways(cfg)
+    wg = [p for p in ps if isinstance(p, agent.WireGuardPath)]
+    assert len(wg) == 3 and len({p.port for p in ps}) == len(ps) and len({p.aux_port for p in wg}) == 3
+
+
+def test_wireguard_alone_is_enough_and_without_wg_nothing_changes(monkeypatch):
+    monkeypatch.setattr(agent, "can_tun", lambda: False)
+    only = {k: v for k, v in WG_ENV.items() if k not in ("TS_AUTHKEY", "TUNNEL_URL", "TUNNEL_VIA_URL", "TUNNEL_VIA_SECRET", "TUNNEL_SECRET", "WG_TUNNEL_TARGET")}
+    assert [p["name"] for p in agent.config_from_env(only)["pathways"]] == ["wireguard"]
+    plain = {k: v for k, v in WG_ENV.items() if not k.startswith("WG_")}
+    assert "wireguard" not in [p["name"] for p in agent.config_from_env(plain)["pathways"]]
+
+
+def wg_path(monkeypatch, handshakes, **over):
+    """A WireGuardPath whose commands are recorded, and whose handshake succeeds only for the endpoints in `handshakes`."""
+    cfg = {"name": "wireguard", "private_key": "PRIV", "peer_pubkey": "PUB", "address": "10.99.3.2/30", "peer_ip": "10.99.3.1",
+           "endpoints": ["a:1", "b:2"], "handshake_wait": 0.1, **over}
+    p = agent.WireGuardPath("wireguard", cfg)
+    p.port = 0
+    calls, current = [], {}
+
+    async def fake_run(*argv, stdin=None):
+        calls.append(argv)
+        if argv[:3] == ("wg", "set", "wg0") and "endpoint" in argv:
+            current["ep"] = argv[argv.index("endpoint") + 1]
+        if argv[:2] == ("ip", "link") and argv[2] == "del" and not p.__dict__.get("_up"):
+            raise RuntimeError("not there")
+        return ""
+
+    async def fake_handshake(timeout):
+        return current.get("ep") in handshakes
+
+    monkeypatch.setattr(p, "_run", fake_run)
+    monkeypatch.setattr(p, "_handshake", fake_handshake)
+    return p, calls
+
+
+def test_wireguard_start_configures_the_interface_and_fails_over_between_endpoints(monkeypatch):
+    p, calls = wg_path(monkeypatch, {"b:2"})
+
+    async def go():
+        await p.start()
+        try:
+            assert p.alive()
+        finally:
+            await p.stop()
+    run(go())
+    flat = [" ".join(c) for c in calls]
+    assert any(c.startswith("ip link add wg0 type wireguard") for c in flat)
+    assert "ip address add 10.99.3.2/30 dev wg0" in flat and "ip route replace 100.64.0.0/10 dev wg0" in flat
+    sets = [c for c in flat if "endpoint" in c]
+    assert [s.split("endpoint ")[1].split()[0] for s in sets] == ["a:1", "b:2"]  # first had no handshake, second did
+    assert "allowed-ips 10.99.3.1/32,100.64.0.0/10" in sets[0] and "persistent-keepalive 25" in sets[0]
+    assert flat[-1] == "ip link del wg0"  # stop() removes the interface
+
+
+def test_wireguard_without_any_handshake_fails_and_serves_nothing(monkeypatch):
+    import pytest
+    p, _ = wg_path(monkeypatch, set())
+
+    async def go():
+        with pytest.raises(RuntimeError, match="no WireGuard handshake"):
+            await p.start()
+        assert not p.alive()
+    run(go())
+
+
+def test_wireguard_socks_dials_through_the_system_route(monkeypatch):
+    p, _ = wg_path(monkeypatch, {"a:1"})
+
+    async def go():
+        srv, port = await echo_server()
+        await p.start()
+        try:
+            sport = p._srv.sockets[0].getsockname()[1]
+            r, w = await agent.socks5_connect("127.0.0.1", port, ("127.0.0.1", sport), 5)
+            w.write(b"hello")
+            await w.drain()
+            assert await asyncio.wait_for(r.readexactly(5), 5) == b"hello"
+            w.close()
+            with __import__("pytest").raises(agent.SocksError):
+                await agent.socks5_connect("127.0.0.1", 1, ("127.0.0.1", sport), 5)  # refused: a SOCKS failure, not a hang
+        finally:
+            await p.stop()
+            srv.close()
+    run(go())
+
+
+def test_wireguard_needs_net_admin_and_via_variant_needs_the_tunnel(monkeypatch):
+    p, _ = wg_path(monkeypatch, set())
+    monkeypatch.setattr(agent, "have_net_admin", lambda: False)
+    assert run(p.precheck()) is False
+    monkeypatch.setattr(agent, "have_net_admin", lambda: True)
+    assert run(p.precheck()) is True  # direct UDP cannot be probed
+    q, _ = wg_path(monkeypatch, set(), via={"url": "wss://x.example", "secret": "s"}, target="b:51820")
+
+    async def unreachable(url, sni=None, timeout=6.0):
+        return False
+    monkeypatch.setattr(agent, "url_reachable", unreachable)
+    assert run(q.precheck()) is False

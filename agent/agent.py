@@ -351,6 +351,133 @@ class TailscalePath(ProcPathway):
         return {e["name"]: f"{self.cfg['hostname']}:{e['tailnet_port']}" for e in self.expose}
 
 
+class WireGuardPath(ProcPathway):
+    """WireGuard to this agent's bridge in the lab, a Tailscale device that forwards every port to us (kubernetes/resources/
+    projects/tunnel-gateway). Two ways to reach the bridge: direct UDP (cfg["endpoints"]), or the same UDP inside a wstunnel
+    wss:// tunnel (cfg["via"]) for networks that only allow HTTPS. Traffic is bidirectional: the bridge forwards its tailnet
+    address's ports to us, and we reach the tailnet through it. Needs CAP_NET_ADMIN and the kernel's wireguard module,
+    not /dev/net/tun. There is no SOCKS server in a WireGuard link, so a tiny one here dials through the interface."""
+
+    def __init__(self, name, cfg):
+        super().__init__(name)
+        self.cfg = cfg
+        self.aux_port = 0  # local UDP port of the wstunnel helper when cfg["via"] is set
+        self._srv = None
+        self._iface = cfg.get("iface", "wg0")
+
+    async def precheck(self):
+        if not have_net_admin():
+            return False
+        v = self.cfg.get("via")
+        if v:
+            return True if v.get("proxy") else await url_reachable(v["url"], v.get("sni"))
+        return True  # UDP cannot be probed; the handshake in start() decides
+
+    async def _run(self, *argv, stdin=None):
+        p = await asyncio.create_subprocess_exec(*argv, stdin=asyncio.subprocess.PIPE if stdin else None,
+                                                 stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.STDOUT)
+        out, _ = await asyncio.wait_for(p.communicate(stdin.encode() if stdin else None), 20)
+        if p.returncode != 0:
+            raise RuntimeError(f"{' '.join(argv[:3])} failed: " + out.decode(errors="replace").strip()[-200:])
+        return out.decode(errors="replace")
+
+    async def _handshake(self, timeout):
+        loop = asyncio.get_running_loop()
+        end = loop.time() + timeout
+        while loop.time() < end:
+            out = await self._run("wg", "show", self._iface, "latest-handshakes")
+            if any(int(ln.split()[1]) > 0 for ln in out.splitlines() if len(ln.split()) == 2):
+                return True
+            await asyncio.sleep(0.5)
+        return False
+
+    async def start(self):
+        c, ifc = self.cfg, self._iface
+        await self._teardown_iface()
+        if c.get("via"):
+            v = c["via"]
+            verify, self.tls = await decide_verify(v["url"], v, self.name)
+            argv = ["wstunnel", "client", "--no-color", "--log-lvl", v.get("log_level", "WARN"),
+                    "-L", f"udp://127.0.0.1:{self.aux_port}:{c['target']}?timeout_sec=0",
+                    "--http-upgrade-path-prefix", v["secret"], *tls_args(v["url"], v, verify)]
+            if v.get("sni"):
+                argv += ["--tls-sni-override", v["sni"]]
+            if v.get("host_header"):
+                argv += ["-H", f"Host: {v['host_header']}"]
+            if v.get("proxy"):
+                argv += ["--http-proxy", v["proxy"]]
+            await self.spawn(*argv, v["url"])
+            await asyncio.sleep(0.5)
+            if not self.alive_procs():
+                raise RuntimeError("wstunnel helper exited")
+            endpoints, wait = [f"127.0.0.1:{self.aux_port}"], c.get("handshake_wait_via", 12)
+        else:
+            endpoints, wait = list(c["endpoints"]), c.get("handshake_wait", 5)
+        await self._run("ip", "link", "add", ifc, "type", "wireguard")
+        await self._run("wg", "set", ifc, "private-key", "/dev/stdin", stdin=c["private_key"] + "\n")
+        await self._run("ip", "address", "add", c["address"], "dev", ifc)
+        await self._run("ip", "link", "set", ifc, "mtu", str(c.get("mtu", 1280)), "up")
+        await self._run("ip", "route", "replace", c.get("tailnet_range", "100.64.0.0/10"), "dev", ifc)
+        for ep in endpoints:
+            await self._run("wg", "set", ifc, "peer", c["peer_pubkey"], "endpoint", ep, "persistent-keepalive", "25",
+                            "allowed-ips", ",".join([c["peer_ip"] + "/32", c.get("tailnet_range", "100.64.0.0/10")]))
+            if await self._handshake(wait):
+                log.info("%s: WireGuard handshake with %s", self.name, ep)
+                break
+            log.warning("%s: no WireGuard handshake with %s", self.name, ep)
+        else:
+            raise RuntimeError("no WireGuard handshake (UDP blocked, or the bridge is down)")
+        self._srv = await asyncio.start_server(self._socks, "127.0.0.1", self.port)
+
+    def alive_procs(self):
+        return all(p.returncode is None for p in self.procs)
+
+    def alive(self):
+        return self._srv is not None and self.alive_procs()
+
+    async def _socks(self, r, w):
+        """Minimal no-auth SOCKS5 CONNECT that dials through the system route (wg0 for the tailnet range)."""
+        try:
+            n = (await r.readexactly(2))[1]
+            await r.readexactly(n)
+            w.write(b"\x05\x00")
+            _, cmd, _, atyp = await r.readexactly(4)
+            host = await read_addr(r, atyp)
+            port = struct.unpack("!H", await r.readexactly(2))[0]
+            if cmd != 1:
+                w.write(b"\x05\x07\x00\x01\x00\x00\x00\x00\x00\x00")
+                w.close()
+                return
+            ur, uw = await asyncio.wait_for(asyncio.open_connection(host, port), 10)
+        except (asyncio.IncompleteReadError, SocksError, OSError, asyncio.TimeoutError):
+            try:
+                w.write(b"\x05\x04\x00\x01\x00\x00\x00\x00\x00\x00")
+                await w.drain()
+            except OSError:
+                pass
+            w.close()
+            return
+        w.write(b"\x05\x00\x00\x01\x00\x00\x00\x00\x00\x00")
+        await w.drain()
+        await relay(r, w, ur, uw)
+
+    async def _teardown_iface(self):
+        try:
+            await self._run("ip", "link", "del", self._iface)
+        except (RuntimeError, OSError, asyncio.TimeoutError):
+            pass  # not there
+
+    async def stop(self):
+        if self._srv:
+            self._srv.close()
+            self._srv = None
+        await super().stop()
+        await self._teardown_iface()
+
+    def endpoints(self):
+        return {"all-ports": f"{self.cfg.get('bridge_name', '<agent>-bridge')}:<any port the host listens on> (the lab bridge forwards them)"}
+
+
 class WstunnelPath(ProcPathway):
     """SOCKS5 over a WebSocket tunnel (wstunnel). Over wss:// on 443 it is indistinguishable from HTTPS to
     anything that is not terminating TLS; the secret path prefix is the credential."""
@@ -697,6 +824,9 @@ def build_pathways(cfg):
         if kind == "tailscale":
             via = {**p["via"], "secret": read_secret(p["via"], "secret")} if p.get("via") else None
             out.append(TailscalePath(name, {"tun": cfg.get("tun", False), **p, "authkey": read_secret(p, "authkey"), "via": via}))
+        elif kind == "wireguard":
+            via = {**p["via"], "secret": read_secret(p["via"], "secret")} if p.get("via") else None
+            out.append(WireGuardPath(name, {**p, "private_key": read_secret(p, "private_key"), "via": via}))
         elif kind == "wstunnel":
             if not p["url"].startswith("wss://"):
                 raise SystemExit(f"pathway {name}: the privileged wstunnel pathway must be wss:// (a ws:// link "
@@ -710,9 +840,18 @@ def build_pathways(cfg):
         p.expose = expose
         if cfg["pathways"][i].get("canary"):
             p.canary = split_hostport(cfg["pathways"][i]["canary"])
-        if isinstance(p, TailscalePath):
+        if isinstance(p, (TailscalePath, WireGuardPath)):
             p.aux_port = base + 50 + i
     return out
+
+
+def have_net_admin():
+    """WireGuard needs CAP_NET_ADMIN (bit 12) and the kernel module, not /dev/net/tun."""
+    try:
+        cap = next(int(ln.split()[1], 16) for ln in open("/proc/self/status") if ln.startswith("CapEff:"))
+        return bool(cap >> 12 & 1)
+    except (OSError, StopIteration, ValueError):
+        return False
 
 
 def can_tun():
@@ -744,6 +883,11 @@ def config_from_env(env):
       TUNNEL_WS_URL     plain ws:// URL for the via-ws pathway (off unless set: ingresses often redirect :80 to https)
       TUNNEL_CANARY     health-check address for the wstunnel-only pathway; must be reachable FROM THE GATEWAY (a LAN or
                         cluster address such as 10.43.0.1:443), unlike CANARY, which is dialled through Tailscale
+      WG_PRIVATE_KEY[_FILE], WG_PEER_PUBKEY, WG_ADDRESS, WG_PEER_IP   WireGuard to this agent's lab bridge (written into agent.env
+                        by the controller). WG_ENDPOINTS (host:port,...) adds the direct-UDP pathway `wireguard` (tried right after
+                        native Tailscale); WG_TUNNEL_TARGET (host:port the gateway dials) adds `wireguard-wss`, the same UDP inside
+                        the TUNNEL_VIA_URL tunnel. Needs NET_ADMIN and the wireguard kernel module, not /dev/net/tun.
+                        WG_BRIDGE_NAME (the bridge's tailnet name, informational), WG_IFACE (wg0), WG_MTU (1280)
       TUN               auto (default: on when /dev/net/tun and NET_ADMIN exist) | true | false
       EXPOSE            default ssh only; "name=host:port:tailnet_port[:gateway_port],..."; "none" publishes nothing
       AUTO_TRUST_CA     false (default) | true | sha256:<fingerprint>[,...]: probe well-known sites at start-up and, if the network
@@ -776,6 +920,15 @@ def config_from_env(env):
     paths = []
     if base.get("authkey"):
         paths.append({"name": "tailscale", "type": "tailscale", **base})
+    # WireGuard to this agent's lab bridge (the controller writes WG_* into agent.env when the TunnelAgent has bridge: true).
+    wg = None
+    if get("WG_PRIVATE_KEY") and get("WG_PEER_PUBKEY") and get("WG_ADDRESS") and get("WG_PEER_IP"):
+        wg = {"type": "wireguard", "private_key": get("WG_PRIVATE_KEY"), "peer_pubkey": get("WG_PEER_PUBKEY"),
+              "address": get("WG_ADDRESS"), "peer_ip": get("WG_PEER_IP"), "bridge_name": get("WG_BRIDGE_NAME") or f"{host}-bridge",
+              "iface": get("WG_IFACE", "wg0"), "mtu": int(get("WG_MTU", 1280))}
+        eps = [x.strip() for x in (get("WG_ENDPOINTS") or "").split(",") if x.strip()]
+        if eps:  # direct UDP is preferred over everything but native Tailscale
+            paths.append({"name": "wireguard", **wg, "endpoints": eps})
     # TUNNEL_URL may list several gateways (comma separated): the first is preferred, the rest are failovers for the
     # wstunnel-only pathway. The Tailscale-over-wstunnel pathways are stateless and use TUNNEL_VIA_URL (default: the first).
     urls = [x.strip() for x in (get("TUNNEL_URL") or "").split(",") if x.strip()]
@@ -798,6 +951,10 @@ def config_from_env(env):
             if get("TUNNEL_WS_URL"):  # opt-in: many ingresses redirect port 80 to https, which breaks ws://
                 paths.append({"name": "tailscale-ws-80", "type": "tailscale", **base,
                               "via": {"url": get("TUNNEL_WS_URL"), "secret": via}})
+    if wg and get("WG_TUNNEL_TARGET") and via:
+        for i, vurl in enumerate(vias):  # the same UDP inside wss://, one pathway per domain like tailscale-wss
+            paths.append({"name": "wireguard-wss" if i == 0 else f"wireguard-wss-{i + 1}", **wg,
+                          "target": get("WG_TUNNEL_TARGET"), "via": {"url": vurl, "secret": via, "verify_tls": verify}})
     if priv:
         for i, gurl in enumerate(urls or ([url] if url else [])):
             wp = {"name": "wss-tunnel" if i == 0 else f"wss-tunnel-{i + 1}", "type": "wstunnel", "url": gurl,
@@ -806,7 +963,7 @@ def config_from_env(env):
                 wp["canary"] = get("TUNNEL_CANARY")
             paths.append(wp)
     if not paths:
-        raise SystemExit("nothing to connect with: set TS_AUTHKEY and/or TUNNEL_URL + TUNNEL_SECRET")
+        raise SystemExit("nothing to connect with: set TS_AUTHKEY, WG_* and/or TUNNEL_URL + TUNNEL_SECRET")
     cfg = {"canary": get("CANARY"), "tun": tun, "pathways": paths,
            "socks_listen": get("SOCKS_LISTEN", "127.0.0.1:1080"), "status_listen": get("STATUS_LISTEN", "127.0.0.1:9099"),
            "hostname": host}
