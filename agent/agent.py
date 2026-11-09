@@ -315,6 +315,11 @@ class TailscalePath(ProcPathway):
             up.append(f"--authkey={c['authkey']}")
         if c.get("login_server"):
             up.append(f"--login-server={c['login_server']}")
+        if self.tun:
+            # TUN mode: tailscaled's iptables chain drops packets from 100.64.0.0/10 that arrive on any interface but tailscale0.
+            # That kills the replies of the `wireguard` pathway (wg0 carries tailnet addresses too) when both run side by side. This
+            # is an end device, not a router, so it needs none of tailscaled's netfilter rules.
+            up.append("--netfilter-mode=off")
         if c.get("accept_routes"):
             up.append("--accept-routes")
         p = await asyncio.create_subprocess_exec(*up, stdout=asyncio.subprocess.PIPE,
