@@ -568,9 +568,10 @@ def test_pathway_order_and_stages(monkeypatch):
     monkeypatch.setattr(agent, "can_tun", lambda: False)
     cfg = agent.config_from_env(WG_ENV)
     assert [p["name"] for p in cfg["pathways"]] == [
-        "tailscale", "wireguard", "tailscale-wss", "wireguard-wss", "wireguard-wss-2", "tailscale-wss-2", "wss-tunnel"]
-    # wireguard and tailscale-wss are one stage (started together, both kept); everything else is a stage of its own
-    assert [p["stage"] for p in cfg["pathways"]] == [1, 2, 2, 3, 4, 5, 6]
+        "tailscale", "wireguard", "tailscale-wss", "tailscale-wss-2", "wireguard-wss", "wireguard-wss-2", "wss-tunnel"]
+    # wireguard and every tailscale-wss variant are one stage (started together; the tailscale-wss variants are a chain, one is
+    # kept); everything else is a stage of its own
+    assert [p["stage"] for p in cfg["pathways"]] == [1, 2, 2, 2, 3, 4, 5]
     direct = cfg["pathways"][1]
     assert direct["endpoints"] == ["c.a.example:31823", "c.b.example:31823"] and direct["bridge_name"] == "box-bridge"
     assert [p["via"]["url"] for p in cfg["pathways"] if p["name"].startswith("wireguard-wss")] == ["wss://c.a.example", "wss://c.b.example"]
@@ -898,5 +899,23 @@ def test_probes_measure_each_pathway():
         await sup.tick()
         assert set(sup.rtt) == {"wireguard", "tailscale-wss"} and sup.info["wireguard"]["rtt_ms"] >= 0
         for p in (a, b):
+            await p.stop()
+    run(go())
+
+
+def test_a_stage_chain_falls_back_to_the_next_domain_and_keeps_wireguard_beside_it():
+    async def go():
+        echo, eport = await echo_server()
+        wg = StagePath("wireguard", 1, group="wireguard")
+        home = StagePath("tailscale-wss", 1, group="tailscale", fail_start=True)  # the home domain is unreachable
+        edge = StagePath("tailscale-wss-2", 1, group="tailscale")
+        edge2 = StagePath("tailscale-wss-3", 1, group="tailscale")
+        sup = make_sup([wg, home, edge, edge2], eport, Clock())
+        await sup.tick()
+        assert [p.name for p in sup.actives] == ["wireguard", "tailscale-wss-2"]  # first working domain only, wireguard beside it
+        assert edge2.starts == 0 and home.starts == 1
+        assert sup.status()["selected"] == "tailscale-wss-2"  # the preferred kind, running under the edge domain
+        assert sup.pick("tailscale-wss") == "tailscale-wss"  # picking the kind works while a variant runs
+        for p in (wg, edge):
             await p.stop()
     run(go())

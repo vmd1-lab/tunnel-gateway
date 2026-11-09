@@ -15,6 +15,7 @@ import ipaddress
 import json
 import logging
 import os
+import re
 import signal
 import ssl
 import struct
@@ -595,9 +596,9 @@ class Supervisor:
                 except OSError:
                     pass
             return self.carrying().name if self.actives else None
-        if not any(p.name == name for p in self.pathways):
+        if not any(self._is(p, name) for p in self.pathways):
             raise ValueError(f"no pathway named {name!r}")
-        if not any(p.name == name for p in self.actives):
+        if not any(self._is(p, name) for p in self.actives):
             raise ValueError(f"{name} is not up (up now: {', '.join(p.name for p in self.actives) or 'nothing'})")
         self.preferred = name
         if self.preferred_path:
@@ -609,9 +610,14 @@ class Supervisor:
                 log.warning("could not remember the choice of pathway: %s", e)
         return name
 
+    @staticmethod
+    def _is(p, name):
+        """p is `name` or one of its variants under another domain / IP (tailscale-wss-2, tailscale-wss-alt1)."""
+        return p.name == name or re.fullmatch(re.escape(name) + r"(-\d+|-alt\d+)", p.name) is not None
+
     def _order(self):
         """Active pathways in the order connections try them: the chosen one first, then by priority."""
-        return sorted(self.actives, key=lambda p: p.name != self.preferred)
+        return sorted(self.actives, key=lambda p: not self._is(p, self.preferred))
 
     def carrying(self):
         return self._order()[0]
@@ -746,22 +752,23 @@ class Supervisor:
 
     async def _start_stage(self, members):
         """Start a stage's pathways at the same time and keep every one that comes up. Pathways that share a group (one node
-        identity, one interface) cannot run together, so only the first of each group is started."""
-        seen, picked = set(), []
+        identity, one interface) cannot run together, so each group is a chain: its members are tried in order (for example
+        tailscale-wss under the home domain, then under an edge domain) and the first that comes up is the one kept."""
+        chains = {}
         for p in members:
-            if p.group is not None:
-                if p.group in seen:
-                    continue
-                seen.add(p.group)
-            picked.append(p)
-        results = await asyncio.gather(*(self.try_start(p) for p in picked), return_exceptions=True)
-        up = []
-        for p, r in zip(picked, results):
-            if r is True:
-                up.append(p)
-            elif isinstance(r, BaseException):
-                await p.stop()
-                self._fail(p, f"start crashed: {r!r}")
+            chains.setdefault(p.group if p.group is not None else id(p), []).append(p)
+
+        async def chain(ps):
+            for p in ps:
+                try:
+                    if await self.try_start(p):
+                        return p
+                except Exception as e:  # noqa: BLE001 - one broken pathway must not stop the others
+                    await p.stop()
+                    self._fail(p, f"start crashed: {e!r}")
+            return None
+        results = await asyncio.gather(*(chain(ps) for ps in chains.values()))
+        up = [p for p in results if p is not None]
         for p in up:
             self._activate(p)
         return up
@@ -1117,10 +1124,6 @@ def config_from_env(env):
         if via and base.get("authkey"):
             paths.append({"name": "tailscale-wss", "type": "tailscale", **base,
                           "via": {"url": url, "secret": via, "verify_tls": verify}})
-            if wg and get("WG_TUNNEL_TARGET"):
-                for i, vurl in enumerate(vias):  # the same UDP inside wss://, one pathway per domain like tailscale-wss
-                    paths.append({"name": "wireguard-wss" if i == 0 else f"wireguard-wss-{i + 1}", **wg,
-                                  "target": get("WG_TUNNEL_TARGET"), "via": {"url": vurl, "secret": via, "verify_tls": verify}})
             for i, ip in enumerate(x.strip() for x in (get("TUNNEL_ALT_IPS") or "").split(",") if x.strip()):
                 paths.append({"name": f"tailscale-wss-alt{i + 1}", "type": "tailscale", **base,
                               "via": {"url": f"wss://{ip}:{u.port or 443}", "sni": gw, "host_header": gw,
@@ -1131,6 +1134,10 @@ def config_from_env(env):
             if get("TUNNEL_WS_URL"):  # opt-in: many ingresses redirect port 80 to https, which breaks ws://
                 paths.append({"name": "tailscale-ws-80", "type": "tailscale", **base,
                               "via": {"url": get("TUNNEL_WS_URL"), "secret": via}})
+            if wg and get("WG_TUNNEL_TARGET"):
+                for i, vurl in enumerate(vias):  # the same UDP inside wss://, one pathway per domain like tailscale-wss
+                    paths.append({"name": "wireguard-wss" if i == 0 else f"wireguard-wss-{i + 1}", **wg,
+                                  "target": get("WG_TUNNEL_TARGET"), "via": {"url": vurl, "secret": via, "verify_tls": verify}})
     if wg and get("WG_TUNNEL_TARGET") and via and not any(q["name"] == "wireguard-wss" for q in paths):
         for i, vurl in enumerate(vias):  # (no tailscale-wss to sit behind: no Tailscale key)
             paths.append({"name": "wireguard-wss" if i == 0 else f"wireguard-wss-{i + 1}", **wg,
@@ -1142,13 +1149,16 @@ def config_from_env(env):
             if get("TUNNEL_CANARY"):  # an address the GATEWAY can reach (LAN/cluster): it has no route to tailnet IPs
                 wp["canary"] = get("TUNNEL_CANARY")
             paths.append(wp)
-    # Stages: one pathway each, in order, except that `wireguard` and `tailscale-wss` form one stage: they are started
-    # together and both are kept if both come up (direct UDP to the bridge, and the tailnet device through the tunnel).
-    n = 0
-    for i, q in enumerate(paths):
-        if not (q["name"] == "tailscale-wss" and i and paths[i - 1]["name"] == "wireguard"):
+    # Stages: one pathway each, in order, except that `wireguard` and every `tailscale-wss*` form one stage. They are started together
+    # and both kinds are kept if they come up (direct UDP to the bridge, and the tailnet device through the tunnel). The
+    # tailscale-wss variants (home domain, edge domains, alternate IPs) are one chain: the first that works is the one kept, so a
+    # dead home name falls back to an edge domain without waiting for a later stage.
+    n, prev = 0, None
+    for q in paths:
+        via_ts = q["type"] == "tailscale" and bool(q.get("via"))
+        if not (via_ts and prev and (prev["name"] == "wireguard" or (prev["type"] == "tailscale" and prev.get("via")))):
             n += 1
-        q["stage"] = n
+        q["stage"], prev = n, q
     if not paths:
         raise SystemExit("nothing to connect with: set TS_AUTHKEY, WG_* and/or TUNNEL_URL + TUNNEL_SECRET")
     cfg = {"canary": get("CANARY"), "tun": tun, "pathways": paths,

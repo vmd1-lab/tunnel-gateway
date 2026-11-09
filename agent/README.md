@@ -223,10 +223,11 @@ Two more pathways, placed to prefer the cheapest route:
 | after `tailscale` | `wireguard`: direct UDP to `coordination.<domain>:<31820+slot>` (each domain tried in turn) | outbound UDP to one of the ingress IPs |
 | after `tailscale-wss*` | `wireguard-wss[-2..]`: the same WireGuard UDP inside the `TUNNEL_VIA_URL` wss tunnel (one pathway per domain) | outbound HTTPS to the gateway |
 
-**Order and stages.** Pathways are tried in stages: 1. `tailscale`; 2. `wireguard` **and** `tailscale-wss` together; 3. `wireguard-wss`
-(one per domain, in turn); then `tailscale-wss-alt*` / `tailscale-wss-N`, then `wss-tunnel*`. A stage starts all its members at the same time and
-**keeps every one that comes up**. When two are up, **one carries new connections** (the *selected* pathway; the other is a hot standby): by default
-`tailscale-wss` (`PREFERRED_PATHWAY`), and the host's `vmd1 agent path pick <name>` changes it (it survives a restart; `pick default` undoes it).
+**Order and stages.** Pathways are tried in stages: 1. `tailscale`; 2. `wireguard` **and** `tailscale-wss` together, where `tailscale-wss` is a
+chain (`tailscale-wss` under the home domain, then `-alt*`, then the edge domains `-2`, `-3`, ...) and the first that works is kept, so an
+unreachable home name falls back to an edge domain inside the same stage; 3. `wireguard-wss` (one per domain, in turn); then `wss-tunnel*`.
+A stage starts all its members at the same time and **keeps every one that comes up**. When two are up, **one carries new connections** (the *selected* pathway; the other is a hot standby): by default
+`tailscale-wss` (`PREFERRED_PATHWAY`; it also matches its variants such as `tailscale-wss-2`), and the host's `vmd1 agent path pick <name>` changes it (it survives a restart; `pick default` undoes it).
 If the selected pathway cannot connect, or drops, the next active one takes over, and a lost pathway is retried (10 s backoff, growing to 5 min).
 Status has `active_all`, `selected`, `preferred` and `rtt_ms` per pathway, and merges the `reachable_at` entries; `vmd1 agent path list` shows it as a table.
 The control API is `POST /path {"name": ...}` on the loopback status listener (`STATUS_LISTEN`). The two can run
