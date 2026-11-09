@@ -66,21 +66,24 @@ the binary to `/usr/local/bin/vmd1`; without registry credentials, or if the pul
 ## Provisioning a server (Debian / Ubuntu)
 
 ```bash
-tunnel-agent/scripts/set-enroll-common.sh            # once: the Tailscale key and CANARY every agent gets (Secret tunnel-enroll-common)
-REGISTRY_USER=agent REGISTRY_PASSWORD=... tunnel-agent/scripts/make-provision.sh <agent-name> [tailnet-hostname]
-scp tunnel-agent/out/provision-<agent-name>.sh server:   # then on the server:  sudo bash provision-<agent-name>.sh
+tunnel-agent/scripts/make-provision.sh <agent-name> [tailnet-hostname]
+# valid for 3 uses until 2026-11-16T...:
+# curl -fsSL https://coordination.vmd1.dev/setup/<agent-name>.<key>?host=<hostname> | sudo sh
 ```
 
-`make-provision.sh` needs the `TunnelAgent` to exist (`agents.yaml`). It mints a **3-use enrollment token** and stores only its hash in
-`Secret enroll-<name>` (expires after 7 days; run it again for a fresh one). The generated script carries the token, not the agent's credentials: it
-`POST`s `{name, token}` to `https://coordination.<domain>/enroll` (each domain in turn, including the Cloudflare-proxied one), gets the whole
-`agent.env` back (the agent's own secrets, the shared Tailscale key and `CANARY`), and writes it to `/opt/tunnel-agent/agent.env` (mode 600). The server
-counts the uses and refuses the token afterwards, or when the agent is suspended. The script deletes itself when the agent is up; if something
-fails earlier it is kept, and a re-run does not spend another use once `agent.env` exists.
+Run the printed line on the server. `make-provision.sh` needs the `TunnelAgent` to exist (`agents.yaml`); it mints a **3-use key** (`<name>.<random>`, expires after 7 days)
+and stores only its hash in `Secret enroll-<name>`. The coordination server answers `GET /setup/<key>` with the provisioning script (rendered from
+`kubernetes/resources/projects/tunnel-gateway/controller/provision.template.sh` and the shared settings in `Secret tunnel-enroll-common`, set with
+`scripts/set-enroll-common.sh`: Tailscale key, admin user and SSH key, registry pull account), only for a currently valid key. The script then `POST`s
+`{name, token}` to `https://coordination.<domain>/enroll` (each domain in turn, including the Cloudflare-proxied one), gets the whole `agent.env` back (the
+agent's own secrets, the shared Tailscale key and `CANARY`), and writes it to `/opt/tunnel-agent/agent.env` (mode 600). Fetching the script does not use a use;
+enrolling does, and the server refuses the key afterwards, after it expires, or when the agent is suspended. The script deletes itself when the agent is up;
+if something fails earlier a re-run of the same line works, and it does not spend another use once `agent.env` exists.
 
-It also creates the admin user (`vivaan`, key-only, passwordless sudo, the key from `~/.ssh/vmd1_servers_ed25519.pub`), installs Docker, and pulls the image
-from `ghcr.io`; if that fails it logs in to `registry.kmnet.uk` with the shared pull account and pulls `registry.kmnet.uk/tunnel-agent` (CI mirrors the image
-there when the repository secrets `REGISTRY_USERNAME` / `REGISTRY_PASSWORD` are set). The output ends with the active pathway(s) and `Done`.
+It also creates the admin user (key-only, passwordless sudo), installs Docker, and pulls the image from `ghcr.io`; if that fails it logs in to
+`registry.kmnet.uk` with the shared pull account and pulls `registry.kmnet.uk/tunnel-agent` (CI mirrors the image there when the repository secrets
+`REGISTRY_USERNAME` / `REGISTRY_PASSWORD` are set), and it installs the `vmd1` CLI from `registry.kmnet.uk/vmd1`. The output ends with the active
+pathway(s) and `Done`. The key is in the URL, so it lands in logs along the path; the 3 uses and the expiry are what limit that.
 
 ## State
 
@@ -148,7 +151,7 @@ open ssh session still breaks). The ingress nodes in front are interchangeable e
 
 All DNS in the container goes through a stub on `127.0.0.153:53` (`/etc/resolv.conf` is repointed, so `tailscaled` and
 `wstunnel` use it too). Order: `dns.google`, `dns.vmd1.dev`, `dns.848226.xyz`, `cloudflare-dns.com` over DoH (RFC 8484,
-TLS verified), then plain `1.1.1.1`, `8.8.8.8`, then the network's own resolver. A failing upstream is skipped for 30s, so a
+TLS **not** verified: a network that re-signs HTTPS tampers with plain DNS too, so verifying would only push every lookup onto the plain path; `DNS_VERIFY_TLS=true` requires a trusted certificate), then plain `1.1.1.1`, `8.8.8.8`, then the network's own resolver. A failing upstream is skipped for 30s, so a
 dead first choice costs one timeout (3s), not one per lookup. SERVFAIL/REFUSED count as failures; NXDOMAIN is an answer.
 DoH hosts without fixed IPs are looked up through the others first. Names without a dot and local suffixes (`.local`,
 `.internal`, `.lan`, `.cluster.local`, the network's `search` domains) skip DoH and go to the network resolver, since public

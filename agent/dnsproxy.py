@@ -42,6 +42,11 @@ DEFAULT_DNS = {
     "timeout": 3.0,
     "cooldown": 30.0,
     "cache_max_ttl": 300,
+    # DoH does NOT verify the server certificate by default: a network that re-signs HTTPS almost certainly tampers with plain DNS
+    # as well, so a DoH answer that cannot be authenticated is no worse than the plain fallback, and failing every lookup over a
+    # missing CA would only push everything onto that plain path. Encryption against passive observers is kept. Set verify_tls
+    # (DNS_VERIFY_TLS=true) to require a trusted certificate instead.
+    "verify_tls": False,
 }
 
 RESOLV = "/etc/resolv.conf"
@@ -351,7 +356,12 @@ class DnsStub:
         c = {**DEFAULT_DNS, **(cfg or {})}
         self.cfg, self.clock = c, clock
         self.timeout, self.cooldown = float(c["timeout"]), float(c["cooldown"])
-        self.ssl_ctx = ssl_ctx or ssl.create_default_context()
+        if ssl_ctx is None:
+            ssl_ctx = ssl.create_default_context()
+            if not c["verify_tls"]:
+                ssl_ctx.check_hostname = False
+                ssl_ctx.verify_mode = ssl.CERT_NONE
+        self.ssl_ctx = ssl_ctx
         self.ssl_ctx.set_alpn_protocols(["h2", "http/1.1"] if h2 else ["http/1.1"])
         self.local = tuple(s.strip(".").lower() for s in list(c["local_suffixes"]) + list(local_suffixes_extra))
         self.network = NetworkUpstream(self, network_servers or [])
