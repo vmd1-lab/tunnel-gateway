@@ -182,7 +182,9 @@ class Pathway:
         self.port = 0
         self.expose: list[dict] = []  # ports on THIS machine to publish to the homelab side (see parse_expose)
         self.canary = None  # (host, port) override of the global canary: tailnet IPs mean nothing to the gateway
-        self.group = None  # pathways in one group share a node identity and cannot run at the same time
+        self.group = None  # pathways in one group share a node identity (or interface) and cannot run at the same time
+        self.stage = None  # pathways of one stage are started together and all kept if they come up (None: a stage of its own)
+        self.sticky = None  # a working pathway that is never swapped for a "better" one (None: yes if it has a group)
 
     async def precheck(self) -> bool:
         """Cheap test that this pathway has a chance, run before it displaces a working pathway of its group."""
@@ -362,8 +364,12 @@ class WireGuardPath(ProcPathway):
         super().__init__(name)
         self.cfg = cfg
         self.aux_port = 0  # local UDP port of the wstunnel helper when cfg["via"] is set
+        self.group = "wireguard"  # one interface (wg0), one peer: wireguard and wireguard-wss cannot run side by side...
+        self.sticky = False  # ...but unlike Tailscale a working one may be swapped for a better one
         self._srv = None
         self._iface = cfg.get("iface", "wg0")
+        self._src = cfg["address"].split("/")[0]
+        self._table = str(cfg.get("route_table", 51820))
 
     async def precheck(self):
         if not have_net_admin():
@@ -418,6 +424,12 @@ class WireGuardPath(ProcPathway):
         await self._run("ip", "address", "add", c["address"], "dev", ifc)
         await self._run("ip", "link", "set", ifc, "mtu", str(c.get("mtu", 1100)), "up")
         await self._run("ip", "route", "replace", c.get("tailnet_range", "100.64.0.0/10"), "dev", ifc)
+        if c.get("source_route", True):
+            # Our own SOCKS server dials from the WireGuard address, and a policy rule sends that source through wg0 alone.
+            # Without it a second tailnet device on this host (tailscale0, from tailscale-wss) wins the route to
+            # 100.64.0.0/10 and this pathway would "work" through the other one, hiding a dead WireGuard link.
+            await self._run("ip", "route", "replace", c.get("tailnet_range", "100.64.0.0/10"), "dev", ifc, "table", self._table)
+            await self._run("ip", "rule", "add", "from", self._src + "/32", "lookup", self._table, "priority", "5000")
         for ep in endpoints:
             await self._run("wg", "set", ifc, "peer", c["peer_pubkey"], "endpoint", ep, "persistent-keepalive", "25",
                             "allowed-ips", ",".join([c["peer_ip"] + "/32", c.get("tailnet_range", "100.64.0.0/10")]))
@@ -448,7 +460,8 @@ class WireGuardPath(ProcPathway):
                 w.write(b"\x05\x07\x00\x01\x00\x00\x00\x00\x00\x00")
                 w.close()
                 return
-            ur, uw = await asyncio.wait_for(asyncio.open_connection(host, port), 10)
+            local = (self._src, 0) if self.cfg.get("source_route", True) else None
+            ur, uw = await asyncio.wait_for(asyncio.open_connection(host, port, local_addr=local), 10)
         except (asyncio.IncompleteReadError, SocksError, OSError, asyncio.TimeoutError):
             try:
                 w.write(b"\x05\x04\x00\x01\x00\x00\x00\x00\x00\x00")
@@ -462,6 +475,11 @@ class WireGuardPath(ProcPathway):
         await relay(r, w, ur, uw)
 
     async def _teardown_iface(self):
+        for _ in range(3):  # a rule left behind by an earlier run or crash would send our source nowhere
+            try:
+                await self._run("ip", "rule", "del", "from", self._src + "/32", "lookup", self._table, "priority", "5000")
+            except (RuntimeError, OSError, asyncio.TimeoutError):
+                break
         try:
             await self._run("ip", "link", "del", self._iface)
         except (RuntimeError, OSError, asyncio.TimeoutError):
@@ -538,11 +556,21 @@ class Supervisor:
         self.backoff_base = backoff_base
         self.backoff_max = backoff_max
         self.clock = clock
-        self.active: Pathway | None = None
-        self.fails = 0
+        self.actives: list[Pathway] = []  # every pathway that is up, best first; traffic uses the first that connects
+        self.counts: dict[str, int] = {}  # consecutive failed probes per active pathway
+        self.rtt: dict[str, float] = {}  # smoothed seconds to reach the canary through each pathway (its speed, as measured)
         self.since = clock()
         self.last_upgrade_try = clock()
         self.info = {p.name: {"state": "idle", "error": None, "failures": 0, "retry_at": 0.0} for p in pathways}
+
+    @property
+    def active(self):
+        """The preferred pathway that is up (status and `remember` report this one)."""
+        return self.actives[0] if self.actives else None
+
+    @property
+    def fails(self):
+        return self.counts.get(self.active.name, 0) if self.active else 0
 
     def _load_memory(self):
         """The pathway that worked last time (and recently), so a restart does not rediscover it through slow failures."""
@@ -587,16 +615,45 @@ class Supervisor:
         return self.active.port if self.active else None
 
     async def connect(self, host, port, timeout=10.0):
-        p = self.active_port()
-        if p is None:
+        """Every new connection is opened through ALL active pathways at once; the best one that connects carries it and the
+        others are closed. With one pathway up this is a plain connect."""
+        if not self.actives:
             raise SocksError("no pathway is up")
-        return await socks5_connect(host, port, ("127.0.0.1", p), timeout)
+        # the one measured to be faster goes first, so it also wins when two connect in the same instant
+        ps = sorted(self.actives, key=lambda p: self.rtt.get(p.name, float("inf")))
+        if len(ps) == 1:
+            return await socks5_connect(host, port, ("127.0.0.1", ps[0].port), timeout)
+        tasks = {asyncio.ensure_future(socks5_connect(host, port, ("127.0.0.1", p.port), timeout)): i for i, p in enumerate(ps)}
+        pending, err = set(tasks), None
+
+        def discard(t):  # a late winner: nobody wants it
+            if not t.cancelled() and t.exception() is None:
+                t.result()[1].close()
+        while pending:
+            done, pending = await asyncio.wait(pending, return_when=asyncio.FIRST_COMPLETED)
+            winner = None
+            for t in sorted(done, key=tasks.get):  # several finished together: the better pathway wins
+                if t.exception() is not None:
+                    err = t.exception()
+                elif winner is None:
+                    winner = t.result()
+                else:
+                    t.result()[1].close()
+            if winner:
+                for t in pending:
+                    t.add_done_callback(discard)
+                return winner
+        raise err
 
     async def probe(self, p) -> bool:
         try:
             host, port = p.canary or self.canary
+            t0 = time.monotonic()
             r, w = await socks5_connect(host, port, ("127.0.0.1", p.port), self.probe_timeout)
+            took = time.monotonic() - t0
             w.close()
+            self.rtt[p.name] = took if p.name not in self.rtt else 0.7 * self.rtt[p.name] + 0.3 * took
+            self.info[p.name]["rtt_ms"] = round(self.rtt[p.name] * 1000, 1)
             return True
         except (SocksError, OSError) as e:
             self.info[p.name]["error"] = str(e)
@@ -638,52 +695,123 @@ class Supervisor:
     def _activate(self, p):
         i = self.info[p.name]
         i.update(state="active", error=None, failures=0, retry_at=0.0)
-        self.active, self.fails, self.since = p, 0, self.clock()
+        before = self.active
+        if p not in self.actives:
+            self.actives.append(p)
+            self.actives.sort(key=self.pathways.index)
+        self.counts[p.name] = 0
+        if self.active is not before:
+            self.since = self.clock()
         log.info("active pathway: %s", p.name)
-        self._remember(p.name)
+        self._remember(self.active.name)
+
+    def _stage(self, p):
+        return p.stage if p.stage is not None else self.pathways.index(p)
+
+    @staticmethod
+    def _sticky(p):
+        return p.sticky if p.sticky is not None else p.group is not None
+
+    def _by_stage(self, pathways):
+        """Group pathways by stage, in the order the stages first appear."""
+        out = {}
+        for p in pathways:
+            out.setdefault(self._stage(p), []).append(p)
+        return list(out.values())
+
+    async def _start_stage(self, members):
+        """Start a stage's pathways at the same time and keep every one that comes up. Pathways that share a group (one node
+        identity, one interface) cannot run together, so only the first of each group is started."""
+        seen, picked = set(), []
+        for p in members:
+            if p.group is not None:
+                if p.group in seen:
+                    continue
+                seen.add(p.group)
+            picked.append(p)
+        results = await asyncio.gather(*(self.try_start(p) for p in picked), return_exceptions=True)
+        up = []
+        for p, r in zip(picked, results):
+            if r is True:
+                up.append(p)
+            elif isinstance(r, BaseException):
+                await p.stop()
+                self._fail(p, f"start crashed: {r!r}")
+        for p in up:
+            self._activate(p)
+        return up
+
+    async def _check_actives(self):
+        before = self.active
+        oks = await asyncio.gather(*(self._healthy(p) for p in self.actives))
+        for p, ok in zip(list(self.actives), oks):
+            if ok:
+                self.counts[p.name] = 0
+                continue
+            self.counts[p.name] = self.counts.get(p.name, 0) + 1
+            if not p.alive() or self.counts[p.name] >= self.fail_threshold:
+                self.actives.remove(p)
+                self.counts.pop(p.name, None)
+                await p.stop()
+                self._fail(p, self.info[p.name]["error"] or "lost")
+        if self.active is not before and self.active:
+            self.since = self.clock()
+
+    async def _healthy(self, p):
+        return p.alive() and await self.probe(p)
+
+    async def _prechecked(self, pathways):
+        results = await asyncio.gather(*(p.precheck() for p in pathways), return_exceptions=True)
+        ok = []
+        for p, r in zip(pathways, results):
+            if r is True:
+                ok.append(p)
+            else:
+                self._fail(p, "precheck failed (network still blocks it)")
+        return ok
+
+    async def _fill(self):
+        """A stage keeps all its pathways: bring back one that dropped or never came up, once its backoff is over."""
+        stages = {self._stage(p) for p in self.actives}
+        held = {p.group for p in self.actives if p.group}
+        missing = [p for p in self.pathways
+                   if p not in self.actives and self._stage(p) in stages and self._ready(p) and p.group not in held]
+        if missing:
+            await self._start_stage(await self._prechecked(missing))
+
+    async def _upgrade(self):
+        """Only pathways that are not sticky (not Tailscale) go looking for something better, every upgrade_interval.
+        A working Tailscale pathway is kept until it actually fails: switching restarts tailscaled and drops connections."""
+        if any(self._sticky(p) for p in self.actives) or self.clock() - self.last_upgrade_try < self.upgrade_interval:
+            return
+        self.last_upgrade_try = self.clock()
+        best = min(self._stage(p) for p in self.actives)
+        better = [p for p in self.pathways if self._stage(p) < best and self._ready(p)]
+        for members in self._by_stage(await self._prechecked(better)):
+            groups = {m.group for m in members if m.group}
+            # Same node identity or interface: two cannot run side by side, so the working one is stopped first (the
+            # precheck above is what makes that worth it).
+            for a in [a for a in self.actives if a.group in groups]:
+                self.actives.remove(a)
+                await a.stop()
+                self.info[a.name]["state"] = "idle"
+            old = list(self.actives)
+            if await self._start_stage(members):
+                for a in old:
+                    self.actives.remove(a)
+                    await a.stop()
+                    self.info[a.name]["state"] = "idle"
+                return
 
     async def tick(self):
-        if self.active:
-            ok = self.active.alive() and await self.probe(self.active)
-            if ok:
-                self.fails = 0
-            else:
-                self.fails += 1
-                if not self.active.alive() or self.fails >= self.fail_threshold:
-                    lost, self.active = self.active, None
-                    await lost.stop()
-                    self._fail(lost, self.info[lost.name]["error"] or "lost")
-        if self.active is None:
-            for p in await self._candidates():
-                if await self.try_start(p):
-                    self._activate(p)
+        await self._check_actives()
+        if not self.actives:
+            for members in self._by_stage(await self._candidates()):
+                if await self._start_stage(members):
                     return
-        elif (self.active.group is None and self.pathways.index(self.active) > 0
-              and self.clock() - self.last_upgrade_try >= self.upgrade_interval):
-            # Only a pathway outside the tailnet group (the wstunnel fallback) goes looking for something better.
-            # A working Tailscale pathway (1-4) is kept until it actually fails: switching would restart
-            # tailscaled and drop connections for no gain.
-            self.last_upgrade_try = self.clock()
-            old = self.active
-            for p in self.pathways[:self.pathways.index(old)]:
-                if not self._ready(p):
-                    continue
-                if not await p.precheck():
-                    self._fail(p, "precheck failed (network still blocks it)")
-                    continue
-                if old is not None and p.group is not None and p.group == old.group:
-                    # Same node identity: two instances cannot run side by side, so the working pathway has to
-                    # be stopped first (the precheck above is what makes that worth it).
-                    self.active = None
-                    await old.stop()
-                    self.info[old.name]["state"] = "idle"
-                    old = None
-                if await self.try_start(p):
-                    self._activate(p)
-                    if old is not None:
-                        await old.stop()
-                        self.info[old.name]["state"] = "idle"
-                    return
+            return
+        await self._fill()
+        await self._upgrade()
 
     async def run(self):
         while True:
@@ -697,7 +825,9 @@ class Supervisor:
         now = self.clock()
         return {"active": self.active.name if self.active else None,
                 "active_for_s": int(now - self.since) if self.active else None,
-                "reachable_at": self.active.endpoints() if self.active else {},
+                "active_all": [p.name for p in self.actives],
+                "fastest": min(self.actives, key=lambda p: self.rtt.get(p.name, float("inf"))).name if self.actives else None,
+                "reachable_at": {k: v for p in reversed(self.actives) for k, v in p.endpoints().items()},
                 "auto_trust_ca": TRUST,
                 "pathways": {n: {**i, "retry_in_s": max(0, int(i["retry_at"] - now)), "tunnel": self._tunnel(n), "tls": self._tls(n)}
                              for n, i in self.info.items()}}
@@ -838,6 +968,7 @@ def build_pathways(cfg):
     for i, p in enumerate(out):
         p.port = base + i
         p.expose = expose
+        p.stage = cfg["pathways"][i].get("stage")
         if cfg["pathways"][i].get("canary"):
             p.canary = split_hostport(cfg["pathways"][i]["canary"])
         if isinstance(p, (TailscalePath, WireGuardPath)):
@@ -942,6 +1073,10 @@ def config_from_env(env):
         if via and base.get("authkey"):
             paths.append({"name": "tailscale-wss", "type": "tailscale", **base,
                           "via": {"url": url, "secret": via, "verify_tls": verify}})
+            if wg and get("WG_TUNNEL_TARGET"):
+                for i, vurl in enumerate(vias):  # the same UDP inside wss://, one pathway per domain like tailscale-wss
+                    paths.append({"name": "wireguard-wss" if i == 0 else f"wireguard-wss-{i + 1}", **wg,
+                                  "target": get("WG_TUNNEL_TARGET"), "via": {"url": vurl, "secret": via, "verify_tls": verify}})
             for i, ip in enumerate(x.strip() for x in (get("TUNNEL_ALT_IPS") or "").split(",") if x.strip()):
                 paths.append({"name": f"tailscale-wss-alt{i + 1}", "type": "tailscale", **base,
                               "via": {"url": f"wss://{ip}:{u.port or 443}", "sni": gw, "host_header": gw,
@@ -952,8 +1087,8 @@ def config_from_env(env):
             if get("TUNNEL_WS_URL"):  # opt-in: many ingresses redirect port 80 to https, which breaks ws://
                 paths.append({"name": "tailscale-ws-80", "type": "tailscale", **base,
                               "via": {"url": get("TUNNEL_WS_URL"), "secret": via}})
-    if wg and get("WG_TUNNEL_TARGET") and via:
-        for i, vurl in enumerate(vias):  # the same UDP inside wss://, one pathway per domain like tailscale-wss
+    if wg and get("WG_TUNNEL_TARGET") and via and not any(q["name"] == "wireguard-wss" for q in paths):
+        for i, vurl in enumerate(vias):  # (no tailscale-wss to sit behind: no Tailscale key)
             paths.append({"name": "wireguard-wss" if i == 0 else f"wireguard-wss-{i + 1}", **wg,
                           "target": get("WG_TUNNEL_TARGET"), "via": {"url": vurl, "secret": via, "verify_tls": verify}})
     if priv:
@@ -963,6 +1098,13 @@ def config_from_env(env):
             if get("TUNNEL_CANARY"):  # an address the GATEWAY can reach (LAN/cluster): it has no route to tailnet IPs
                 wp["canary"] = get("TUNNEL_CANARY")
             paths.append(wp)
+    # Stages: one pathway each, in order, except that `wireguard` and `tailscale-wss` form one stage: they are started
+    # together and both are kept if both come up (direct UDP to the bridge, and the tailnet device through the tunnel).
+    n = 0
+    for i, q in enumerate(paths):
+        if not (q["name"] == "tailscale-wss" and i and paths[i - 1]["name"] == "wireguard"):
+            n += 1
+        q["stage"] = n
     if not paths:
         raise SystemExit("nothing to connect with: set TS_AUTHKEY, WG_* and/or TUNNEL_URL + TUNNEL_SECRET")
     cfg = {"canary": get("CANARY"), "tun": tun, "pathways": paths,

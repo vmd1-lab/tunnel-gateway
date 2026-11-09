@@ -564,11 +564,13 @@ WG_ENV = {"CANARY": "100.70.1.1:443", "TS_AUTHKEY": "k", "TS_HOSTNAME": "box", "
           "WG_ENDPOINTS": "c.a.example:31823, c.b.example:31823", "WG_TUNNEL_TARGET": "bridge-box.tunnel-bridge.svc.cluster.local:51820"}
 
 
-def test_wireguard_pathways_sit_after_native_tailscale_and_after_the_tailscale_wss_ones(monkeypatch):
+def test_pathway_order_and_stages(monkeypatch):
     monkeypatch.setattr(agent, "can_tun", lambda: False)
     cfg = agent.config_from_env(WG_ENV)
     assert [p["name"] for p in cfg["pathways"]] == [
-        "tailscale", "wireguard", "tailscale-wss", "tailscale-wss-2", "wireguard-wss", "wireguard-wss-2", "wss-tunnel"]
+        "tailscale", "wireguard", "tailscale-wss", "wireguard-wss", "wireguard-wss-2", "tailscale-wss-2", "wss-tunnel"]
+    # wireguard and tailscale-wss are one stage (started together, both kept); everything else is a stage of its own
+    assert [p["stage"] for p in cfg["pathways"]] == [1, 2, 2, 3, 4, 5, 6]
     direct = cfg["pathways"][1]
     assert direct["endpoints"] == ["c.a.example:31823", "c.b.example:31823"] and direct["bridge_name"] == "box-bridge"
     assert [p["via"]["url"] for p in cfg["pathways"] if p["name"].startswith("wireguard-wss")] == ["wss://c.a.example", "wss://c.b.example"]
@@ -588,7 +590,7 @@ def test_wireguard_alone_is_enough_and_without_wg_nothing_changes(monkeypatch):
 def wg_path(monkeypatch, handshakes, **over):
     """A WireGuardPath whose commands are recorded, and whose handshake succeeds only for the endpoints in `handshakes`."""
     cfg = {"name": "wireguard", "private_key": "PRIV", "peer_pubkey": "PUB", "address": "10.99.3.2/30", "peer_ip": "10.99.3.1",
-           "endpoints": ["a:1", "b:2"], "handshake_wait": 0.1, **over}
+           "endpoints": ["a:1", "b:2"], "handshake_wait": 0.1, "source_route": False, **over}
     p = agent.WireGuardPath("wireguard", cfg)
     p.port = 0
     calls, current = [], {}
@@ -683,3 +685,150 @@ def test_wireguard_mtu_defaults_to_1100_and_can_be_set(monkeypatch):
     run(p.start())
     assert any(" ".join(c).startswith("ip link set wg0 mtu 1100 up") for c in calls)
     run(p.stop())
+
+
+def test_wireguard_source_route_pins_our_dialer_to_wg0(monkeypatch):
+    p, calls = wg_path(monkeypatch, {"a:1"}, source_route=True)
+    run(p.start())
+    run(p.stop())
+    flat = [" ".join(c) for c in calls]
+    assert "ip route replace 100.64.0.0/10 dev wg0 table 51820" in flat
+    assert "ip rule add from 10.99.3.2/32 lookup 51820 priority 5000" in flat
+    assert flat.index("ip rule add from 10.99.3.2/32 lookup 51820 priority 5000") < len(flat) - 1
+    assert "ip rule del from 10.99.3.2/32 lookup 51820 priority 5000" in flat[-6:]  # removed again before the interface goes
+    assert flat[-1] == "ip link del wg0"
+    assert p.group == "wireguard" and p.sticky is False
+
+
+class StagePath(FakePath):
+    def __init__(self, name, stage, group=None, **kw):
+        super().__init__(name, **kw)
+        self.stage, self.group = stage, group
+
+
+def test_a_stage_is_started_together_and_every_pathway_that_comes_up_is_kept():
+    async def go():
+        echo, eport = await echo_server()
+        t = StagePath("ts", 0, group="tailscale", fail_start=True)
+        wg, tw = StagePath("wireguard", 1, group="wireguard"), StagePath("tailscale-wss", 1, group="tailscale")
+        wgw = StagePath("wireguard-wss", 2, group="wireguard")
+        sup = make_sup([t, wg, tw, wgw], eport, Clock())
+        await sup.tick()
+        assert [p.name for p in sup.actives] == ["wireguard", "tailscale-wss"] and sup.active is wg
+        assert wgw.starts == 0  # a later stage is not started once an earlier one is up
+        st = sup.status()
+        assert st["active"] == "wireguard" and st["active_all"] == ["wireguard", "tailscale-wss"]
+        r, w = await sup.connect("127.0.0.1", eport)  # served by the best one
+        w.close()
+        for p in (wg, tw):
+            await p.stop()
+    run(go())
+
+
+def test_one_member_of_a_stage_is_enough_and_the_other_is_retried_after_its_backoff():
+    async def go():
+        echo, eport = await echo_server()
+        clock = Clock()
+        wg, tw = StagePath("wireguard", 1, group="wireguard", fail_start=True), StagePath("tailscale-wss", 1, group="tailscale")
+        sup = make_sup([wg, tw], eport, clock, backoff_base=10)
+        await sup.tick()
+        assert [p.name for p in sup.actives] == ["tailscale-wss"]
+        wg.fail_start = False
+        starts = wg.starts
+        await sup.tick()
+        assert wg.starts == starts  # still backing off
+        clock.t += 30
+        await sup.tick()
+        assert [p.name for p in sup.actives] == ["wireguard", "tailscale-wss"] and sup.active is wg
+        for p in (wg, tw):
+            await p.stop()
+    run(go())
+
+
+def test_every_new_connection_is_opened_through_all_active_pathways_and_one_carries_it():
+    async def go():
+        echo, eport = await echo_server()
+        a, b = StagePath("wireguard", 1, group="wireguard"), StagePath("tailscale-wss", 1, group="tailscale")
+        sup = make_sup([a, b], eport, Clock())
+        await sup.tick()
+        seen = {"a": 0, "b": 0}
+        for p, k in ((a, "a"), (b, "b")):  # replace each pathway's proxy with one that counts the attempt and hangs up
+            p.server.close()
+
+            async def h(r, w, k=k):
+                seen[k] += 1
+                w.close()
+            p.server = await asyncio.start_server(h, "127.0.0.1", 0)
+            p.port = p.server.sockets[0].getsockname()[1]
+        with __import__("pytest").raises((agent.SocksError, OSError)):
+            await sup.connect("127.0.0.1", eport)  # both hang up, so it fails, but both were tried
+        assert seen == {"a": 1, "b": 1}  # both pathways were asked
+        a.server.close()
+        b.server.close()
+    run(go())
+
+
+def test_traffic_falls_back_to_the_other_active_pathway_and_a_lost_one_leaves_the_rest():
+    async def go():
+        echo, eport = await echo_server()
+        clock = Clock()
+        a, b = StagePath("wireguard", 1, group="wireguard"), StagePath("tailscale-wss", 1, group="tailscale")
+        sup = make_sup([a, b], eport, clock, fail_threshold=1)
+        await sup.tick()
+        a.server.close()  # a's proxy refuses, but a has not been probed yet
+        r, w = await sup.connect("127.0.0.1", eport)
+        w.write(b"x")
+        assert await r.readexactly(1) == b"x"  # went through b
+        w.close()
+        await sup.tick()
+        assert [p.name for p in sup.actives] == ["tailscale-wss"] and sup.active is b
+        assert sup.info["wireguard"]["state"] == "failed"
+        await b.stop()
+    run(go())
+
+
+def test_wireguard_wss_upgrades_to_the_wireguard_stage_without_two_wg0s_at_once():
+    async def go():
+        echo, eport = await echo_server()
+        clock = Clock()
+        running = set()
+
+        class Wg(StagePath):
+            async def start(self):
+                assert not running, "two WireGuard pathways at once"
+                await super().start()
+                running.add(self.name)
+
+            async def stop(self):
+                running.discard(self.name)
+                await super().stop()
+        wg, wgw = Wg("wireguard", 1, group="wireguard", fail_start=True), Wg("wireguard-wss", 2, group="wireguard")
+        wg.sticky = wgw.sticky = False
+        sup = make_sup([wg, wgw], eport, clock, upgrade_interval=300, backoff_base=10)
+        await sup.tick()
+        assert sup.active is wgw
+        wg.fail_start = False
+        clock.t += 400
+        await sup.tick()
+        assert sup.active is wg and [p.name for p in sup.actives] == ["wireguard"] and running == {"wireguard"}
+        await wg.stop()
+    run(go())
+
+
+def test_probes_measure_each_pathway_and_the_faster_one_wins_a_tie():
+    async def go():
+        echo, eport = await echo_server()
+        a, b = StagePath("wireguard", 1, group="wireguard"), StagePath("tailscale-wss", 1, group="tailscale")
+        sup = make_sup([a, b], eport, Clock())
+        await sup.tick()
+        assert set(sup.rtt) == {"wireguard", "tailscale-wss"} and sup.info["wireguard"]["rtt_ms"] >= 0
+        sup.rtt.update({"wireguard": 0.300, "tailscale-wss": 0.020})  # wireguard has become the slow one
+        st = sup.status()
+        assert st["fastest"] == "tailscale-wss" and st["active"] == "wireguard"  # priority order is unchanged, speed is not
+        r, w = await sup.connect("127.0.0.1", eport)
+        w.write(b"y")
+        assert await r.readexactly(1) == b"y"
+        w.close()
+        for p in (a, b):
+            await p.stop()
+    run(go())
