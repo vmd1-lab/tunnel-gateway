@@ -57,6 +57,25 @@ curl -s localhost:9099                                 # which pathway won, tunn
 Use an **ephemeral, pre-authorized, tagged** Tailscale key (`tag:agent`) so dead agents disappear from the tailnet.
 `TUN` defaults to `auto`: a real `tailscale0` when `/dev/net/tun` and `NET_ADMIN` are present, userspace otherwise.
 
+## Provisioning a server (Debian / Ubuntu)
+
+```bash
+tunnel-agent/scripts/set-enroll-common.sh            # once: the Tailscale key and CANARY every agent gets (Secret tunnel-enroll-common)
+REGISTRY_USER=agent REGISTRY_PASSWORD=... tunnel-agent/scripts/make-provision.sh <agent-name> [tailnet-hostname]
+scp tunnel-agent/out/provision-<agent-name>.sh server:   # then on the server:  sudo bash provision-<agent-name>.sh
+```
+
+`make-provision.sh` needs the `TunnelAgent` to exist (`agents.yaml`). It mints a **3-use enrollment token** and stores only its hash in
+`Secret enroll-<name>` (expires after 7 days; run it again for a fresh one). The generated script carries the token, not the agent's credentials: it
+`POST`s `{name, token}` to `https://coordination.<domain>/enroll` (each domain in turn, including the Cloudflare-proxied one), gets the whole
+`agent.env` back (the agent's own secrets, the shared Tailscale key and `CANARY`), and writes it to `/opt/tunnel-agent/agent.env` (mode 600). The server
+counts the uses and refuses the token afterwards, or when the agent is suspended. The script deletes itself when the agent is up; if something
+fails earlier it is kept, and a re-run does not spend another use once `agent.env` exists.
+
+It also creates the admin user (`vivaan`, key-only, passwordless sudo, the key from `~/.ssh/vmd1_servers_ed25519.pub`), installs Docker, and pulls the image
+from `ghcr.io`; if that fails it logs in to `registry.kmnet.uk` with the shared pull account and pulls `registry.kmnet.uk/tunnel-agent` (CI mirrors the image
+there when the repository secrets `REGISTRY_USERNAME` / `REGISTRY_PASSWORD` are set). The output ends with the active pathway(s) and `Done`.
+
 ## State
 
 The only thing persisted is `tailscaled`'s state dir, `/var/lib/tailscale` (`TS_STATE_DIR`): the node key, i.e. the device's
@@ -198,7 +217,14 @@ Two more pathways, placed to prefer the cheapest route:
 | after `tailscale` | `wireguard`: direct UDP to `coordination.<domain>:<31820+slot>` (each domain tried in turn) | outbound UDP to one of the ingress IPs |
 | after `tailscale-wss*` | `wireguard-wss[-2..]`: the same WireGuard UDP inside the `TUNNEL_VIA_URL` wss tunnel (one pathway per domain) | outbound HTTPS to the gateway |
 
-So the order is `tailscale`, `wireguard`, `tailscale-wss*`, `wireguard-wss*`, `wss-tunnel*`: direct WireGuard is tried before Tailscale-over-wstunnel. It needs
+**Order and stages.** Pathways are tried in stages: 1. `tailscale`; 2. `wireguard` **and** `tailscale-wss` together; 3. `wireguard-wss`
+(one per domain, in turn); then `tailscale-wss-alt*` / `tailscale-wss-N`, then `wss-tunnel*`. A stage starts all its members at the same time and
+**keeps every one that comes up**: with both `wireguard` and `tailscale-wss` up, **every new connection is opened through both at once and the faster one
+carries it**: whichever connects first, with ties going to the pathway whose probes measured the lower round-trip time (`rtt_ms` per pathway and
+`fastest` in the status). The slower attempt is closed, so the speed of each path is judged afresh for every connection. If one of them dies the other carries on while the lost one is retried (10 s backoff,
+growing to 5 min). Status lists them in `active_all` (`active` is the preferred one) and merges their `reachable_at` entries. The two can run
+together because `wireguard` dials from its own address and a policy rule (priority 5000, table 51820) sends that source through `wg0`, so
+`tailscale0` (TUN mode) cannot capture its traffic and hide a dead link. `wireguard` and `wireguard-wss` share `wg0`, so they never run together. It needs
 `NET_ADMIN` (not `/dev/net/tun`) and the kernel's wireguard module; without them the pathways are skipped. Use `network_mode: host` to mean the host: the bridge forwards to the agent's
 WireGuard address, so every port the host listens on is reachable on the bridge's tailnet address. Inbound reachability is whatever the Tailscale ACL grants `tag:agent`.
 
