@@ -1081,7 +1081,8 @@ def config_from_env(env):
                         CA_PROBE_SITES (comma list, default facebook.com, nextdns.io, ...), CA_PROBE_MIN_SITES (default 2:
                         sites one CA must have signed, unless pinned). See autotrust.py for the risks.
       VERIFY_TLS        false (default: trust any certificate) | auto (verify if possible) | true (refuse untrusted)
-      DNS               true (default) | false;  DNS_DOH: comma list of DoH hosts replacing the defaults
+      DNS               true (default) | false;  DNS_DOH: comma list of DoH hosts replacing the defaults;
+                        DNS_VERIFY_TLS: false (default, DoH accepts any certificate: see dnsproxy.DEFAULT_DNS) | true
       TS_STATE_DIR      default /var/lib/tailscale (a volume there is optional, see README)
       PREFERRED_PATHWAY which active pathway carries new connections when several are up (default tailscale-wss); change it
                         on the host with `vmd1 agent path pick <name>`
@@ -1185,6 +1186,8 @@ def config_from_env(env):
     dns = {}
     if not truthy(get("DNS", "true")):
         dns["enabled"] = False
+    if get("DNS_VERIFY_TLS"):
+        dns["verify_tls"] = truthy(get("DNS_VERIFY_TLS"))
     if get("DNS_DOH"):
         dns["doh"] = [{"host": h.strip()} for h in get("DNS_DOH").split(",") if h.strip()]
     if dns:

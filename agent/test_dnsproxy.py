@@ -337,3 +337,19 @@ def test_doh_over_http2_works_against_a_server_that_refuses_http11(certs):
         resp = await s.resolve(dnsproxy.build_query("example.com"))
         assert dnsproxy.answer_ips(resp) == ["192.0.2.1"] and f.hits == 1 and s.stats["doh:dns1.test"]["served"] == 1
     run(go())
+
+
+def test_doh_does_not_verify_the_certificate_unless_asked():
+    import ssl
+    default = dnsproxy.DnsStub({"doh": [], "fallback": []})
+    assert default.ssl_ctx.verify_mode == ssl.CERT_NONE and default.ssl_ctx.check_hostname is False
+    strict = dnsproxy.DnsStub({"doh": [], "fallback": [], "verify_tls": True})
+    assert strict.ssl_ctx.verify_mode == ssl.CERT_REQUIRED and strict.ssl_ctx.check_hostname is True
+
+
+def test_env_dns_verify_tls_reaches_the_dns_config(monkeypatch):
+    import agent
+    monkeypatch.setattr(agent, "can_tun", lambda: False)
+    base = {"CANARY": "1.2.3.4:443", "TS_AUTHKEY": "k"}
+    assert "verify_tls" not in (agent.config_from_env(base).get("dns") or {})
+    assert agent.config_from_env({**base, "DNS_VERIFY_TLS": "true"})["dns"]["verify_tls"] is True
