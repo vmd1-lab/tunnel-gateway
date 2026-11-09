@@ -177,6 +177,18 @@ log "starting the agent"
 docker compose -f "$AGENT_DIR/compose.yml" up -d --remove-orphans >/dev/null 2>&1 \
   || docker compose -f "$AGENT_DIR/compose.yml" up -d --remove-orphans
 
+# ---- 7b. the host CLI (`vmd1 agent path list|pick`, `down`, `up`): a scratch image on the private registry ---------------
+install_vmd1() {
+  [ -n "$REGISTRY_USER" ] || return 0
+  printf '%s' "$REGISTRY_PASSWORD" | docker login "$REGISTRY_HOST" -u "$REGISTRY_USER" --password-stdin >/dev/null 2>&1 || return 0
+  img="$REGISTRY_HOST/vmd1:latest"
+  if timeout 120 docker pull -q "$img" >/dev/null 2>&1 && docker create --name vmd1-install "$img" /vmd1 >/dev/null 2>&1; then
+    docker cp vmd1-install:/vmd1 /usr/local/bin/vmd1 >/dev/null 2>&1 && chmod 0755 /usr/local/bin/vmd1 || true
+    docker rm vmd1-install >/dev/null 2>&1 || true
+  fi
+  docker logout "$REGISTRY_HOST" >/dev/null 2>&1 || true
+}
+
 # ---- 7. verify ---------------------------------------------------------------------------------------------------
 log "waiting for a working pathway (up to 3 minutes)"
 status=""
@@ -198,8 +210,7 @@ if name.startswith("wss-tunnel"):
     m = re.search(r":(\d+)", str((st.get("reachable_at") or {}).get("ssh", "")))
     print("port:    " + (m.group(1) if m else "?"))
 '
-  # the host-side CLI ships inside the image (older images do not have it yet)
-  docker cp tunnel-agent:/usr/local/bin/vmd1 /usr/local/bin/vmd1 >/dev/null 2>&1 && chmod 0755 /usr/local/bin/vmd1 || true
+  install_vmd1
   echo "Done"
   # The enrollment token and the registry login live only in this file: it has served its purpose.
   if [ -f "$0" ]; then shred -u "$0" 2>/dev/null || rm -f "$0"; fi

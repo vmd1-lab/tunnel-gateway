@@ -60,8 +60,8 @@ Use an **ephemeral, pre-authorized, tagged** Tailscale key (`tag:agent`) so dead
 ## The `vmd1` CLI (on the host)
 
 `vmd1 agent path list | path pick <name|default> | down | up` (source: github.com/vmd1/cli, a modular CLI that `nodectl` will join). `path` uses the loopback
-status API above; `down` / `up` are `docker compose down` / `up -d` on `/opt/tunnel-agent/compose.yml`. The provisioning script copies the binary out of the agent image
-to `/usr/local/bin/vmd1`.
+status API above; `down` / `up` are `docker compose down` / `up -d` on `/opt/tunnel-agent/compose.yml`. The provisioning script pulls the scratch image `registry.example.com/vmd1` (published by that repo's Release workflow) with the shared pull account and copies
+the binary to `/usr/local/bin/vmd1`; without registry credentials, or if the pull fails, it is skipped.
 
 ## Provisioning a server (Debian / Ubuntu)
 
