@@ -542,10 +542,15 @@ class WstunnelPath(ProcPathway):
 class Supervisor:
     def __init__(self, pathways, canary, probe_interval=15, fail_threshold=2, upgrade_interval=300,
                  start_timeout=30, probe_timeout=6, backoff_base=10, backoff_max=300, start_poll=1.0,
-                 clock=time.monotonic, memory_path=None, memory_ttl=21600, wall=time.time):
+                 clock=time.monotonic, memory_path=None, memory_ttl=21600, wall=time.time,
+                 preferred="tailscale-wss", preferred_path=None):
         self.start_poll = start_poll
         self.memory_path, self.memory_ttl, self.wall = memory_path, memory_ttl, wall
         self.remembered = self._load_memory()
+        # Which active pathway carries new connections when several are up: `vmd1 agent path pick` changes it (and it survives a
+        # restart); "default" goes back to the configured one. If it is not up, the best pathway that is carries them.
+        self.default_preferred, self.preferred_path = preferred, preferred_path
+        self.preferred = self._load_preferred() or preferred
         self.pathways = pathways
         self.canary = canary
         self.probe_interval = probe_interval
@@ -571,6 +576,45 @@ class Supervisor:
     @property
     def fails(self):
         return self.counts.get(self.active.name, 0) if self.active else 0
+
+    def _load_preferred(self):
+        try:
+            with open(self.preferred_path) as f:
+                name = json.load(f)["name"]
+            return name if isinstance(name, str) else None
+        except (OSError, ValueError, KeyError, TypeError):
+            return None
+
+    def pick(self, name):
+        """Make `name` (an active pathway) carry new connections; "default" restores the configured choice."""
+        if name in ("default", "auto"):
+            self.preferred = self.default_preferred
+            if self.preferred_path:
+                try:
+                    os.remove(self.preferred_path)
+                except OSError:
+                    pass
+            return self.carrying().name if self.actives else None
+        if not any(p.name == name for p in self.pathways):
+            raise ValueError(f"no pathway named {name!r}")
+        if not any(p.name == name for p in self.actives):
+            raise ValueError(f"{name} is not up (up now: {', '.join(p.name for p in self.actives) or 'nothing'})")
+        self.preferred = name
+        if self.preferred_path:
+            try:
+                os.makedirs(os.path.dirname(self.preferred_path), exist_ok=True)
+                with open(self.preferred_path, "w") as f:
+                    json.dump({"name": name}, f)
+            except OSError as e:
+                log.warning("could not remember the choice of pathway: %s", e)
+        return name
+
+    def _order(self):
+        """Active pathways in the order connections try them: the chosen one first, then by priority."""
+        return sorted(self.actives, key=lambda p: p.name != self.preferred)
+
+    def carrying(self):
+        return self._order()[0]
 
     def _load_memory(self):
         """The pathway that worked last time (and recently), so a restart does not rediscover it through slow failures."""
@@ -615,34 +659,15 @@ class Supervisor:
         return self.active.port if self.active else None
 
     async def connect(self, host, port, timeout=10.0):
-        """Every new connection is opened through ALL active pathways at once; the best one that connects carries it and the
-        others are closed. With one pathway up this is a plain connect."""
+        """Through the chosen pathway; if it cannot connect and another is up, through that one."""
         if not self.actives:
             raise SocksError("no pathway is up")
-        # the one measured to be faster goes first, so it also wins when two connect in the same instant
-        ps = sorted(self.actives, key=lambda p: self.rtt.get(p.name, float("inf")))
-        if len(ps) == 1:
-            return await socks5_connect(host, port, ("127.0.0.1", ps[0].port), timeout)
-        tasks = {asyncio.ensure_future(socks5_connect(host, port, ("127.0.0.1", p.port), timeout)): i for i, p in enumerate(ps)}
-        pending, err = set(tasks), None
-
-        def discard(t):  # a late winner: nobody wants it
-            if not t.cancelled() and t.exception() is None:
-                t.result()[1].close()
-        while pending:
-            done, pending = await asyncio.wait(pending, return_when=asyncio.FIRST_COMPLETED)
-            winner = None
-            for t in sorted(done, key=tasks.get):  # several finished together: the better pathway wins
-                if t.exception() is not None:
-                    err = t.exception()
-                elif winner is None:
-                    winner = t.result()
-                else:
-                    t.result()[1].close()
-            if winner:
-                for t in pending:
-                    t.add_done_callback(discard)
-                return winner
+        err = None
+        for p in self._order():
+            try:
+                return await socks5_connect(host, port, ("127.0.0.1", p.port), timeout)
+            except (SocksError, OSError) as e:
+                err = e
         raise err
 
     async def probe(self, p) -> bool:
@@ -826,7 +851,7 @@ class Supervisor:
         return {"active": self.active.name if self.active else None,
                 "active_for_s": int(now - self.since) if self.active else None,
                 "active_all": [p.name for p in self.actives],
-                "fastest": min(self.actives, key=lambda p: self.rtt.get(p.name, float("inf"))).name if self.actives else None,
+                "selected": self.carrying().name if self.actives else None, "preferred": self.preferred,
                 "reachable_at": {k: v for p in reversed(self.actives) for k, v in p.endpoints().items()},
                 "auto_trust_ca": TRUST,
                 "pathways": {n: {**i, "retry_in_s": max(0, int(i["retry_at"] - now)), "tunnel": self._tunnel(n), "tls": self._tls(n)}
@@ -886,17 +911,34 @@ class FrontEnd:
         return handler
 
     async def status(self, r, w):
+        """GET: the status. POST /path {"name": ...}: choose which active pathway carries new connections (the `vmd1` CLI).
+        Loopback only (STATUS_LISTEN), like the status itself."""
         try:
-            await r.readuntil(b"\r\n\r\n")
-        except (asyncio.IncompleteReadError, asyncio.LimitOverrunError, OSError):
+            head = await r.readuntil(b"\r\n\r\n")
+            line = head.split(b"\r\n", 1)[0].decode("latin-1").split()
+            method, path = (line + ["", ""])[:2]
+            n = 0
+            for h in head.decode("latin-1").split("\r\n")[1:]:
+                if h.lower().startswith("content-length:"):
+                    n = int(h.split(":", 1)[1])
+            body = await r.readexactly(n) if 0 < n <= 4096 else b""
+        except (asyncio.IncompleteReadError, asyncio.LimitOverrunError, OSError, ValueError):
             w.close()
             return
-        st = self.sup.status()
-        if self.dns:
-            st["dns"] = self.dns.status()
-        body = json.dumps(st, indent=2).encode()
-        w.write(b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nConnection: close\r\n"
-                b"Content-Length: " + str(len(body)).encode() + b"\r\n\r\n" + body)
+        code, obj = 200, None
+        if method == "POST" and path.rstrip("/") == "/path":
+            try:
+                chosen = self.sup.pick(json.loads(body)["name"])
+                obj = {"ok": True, "selected": chosen}
+            except (ValueError, KeyError, TypeError) as e:
+                code, obj = 409, {"ok": False, "error": str(e)}
+        else:
+            obj = self.sup.status()
+            if self.dns:
+                obj["dns"] = self.dns.status()
+        out = json.dumps(obj, indent=2).encode()
+        w.write(f"HTTP/1.1 {code} {'OK' if code == 200 else 'Conflict'}\r\nContent-Type: application/json\r\nConnection: close\r\n"
+                f"Content-Length: {len(out)}\r\n\r\n".encode() + out)
         await w.drain()
         w.close()
 
@@ -1029,6 +1071,8 @@ def config_from_env(env):
       VERIFY_TLS        false (default: trust any certificate) | auto (verify if possible) | true (refuse untrusted)
       DNS               true (default) | false;  DNS_DOH: comma list of DoH hosts replacing the defaults
       TS_STATE_DIR      default /var/lib/tailscale (a volume there is optional, see README)
+      PREFERRED_PATHWAY which active pathway carries new connections when several are up (default tailscale-wss); change it
+                        on the host with `vmd1 agent path pick <name>`
       PATHWAY_MEMORY_TTL  seconds a restart starts with the pathway that worked last (default 21600; 0 = always start from the top)
       SOCKS_LISTEN, STATUS_LISTEN, UPGRADE_INTERVAL, PROBE_INTERVAL, LOG_LEVEL
     """
@@ -1111,6 +1155,8 @@ def config_from_env(env):
            "socks_listen": get("SOCKS_LISTEN", "127.0.0.1:1080"), "status_listen": get("STATUS_LISTEN", "127.0.0.1:9099"),
            "hostname": host}
     cfg["memory_path"] = os.path.join(base["state_dir"], "last-pathway.json")
+    cfg["preferred"] = get("PREFERRED_PATHWAY", "tailscale-wss")
+    cfg["preferred_path"] = os.path.join(base["state_dir"], "preferred-pathway.json")
     cfg["memory_ttl"] = int(get("PATHWAY_MEMORY_TTL", 21600))
     for k, name in (("UPGRADE_INTERVAL", "upgrade_interval"), ("PROBE_INTERVAL", "probe_interval")):
         if get(k):
@@ -1164,7 +1210,7 @@ async def amain(cfg):
     pathways = build_pathways(cfg)
     sup = Supervisor(pathways, split_hostport(cfg["canary"]),
                      **{k: cfg[k] for k in ("probe_interval", "fail_threshold", "upgrade_interval", "start_timeout",
-                                  "memory_path", "memory_ttl")
+                                  "memory_path", "memory_ttl", "preferred", "preferred_path")
                         if k in cfg})
     fe = FrontEnd(sup, dns)
     servers = [await asyncio.start_server(fe.socks, *split_hostport(cfg.get("socks_listen", "127.0.0.1:1080"))),

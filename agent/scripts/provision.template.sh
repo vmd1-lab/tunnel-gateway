@@ -198,6 +198,8 @@ if name.startswith("wss-tunnel"):
     m = re.search(r":(\d+)", str((st.get("reachable_at") or {}).get("ssh", "")))
     print("port:    " + (m.group(1) if m else "?"))
 '
+  # the host-side CLI ships inside the image (older images do not have it yet)
+  docker cp tunnel-agent:/usr/local/bin/vmd1 /usr/local/bin/vmd1 >/dev/null 2>&1 && chmod 0755 /usr/local/bin/vmd1 || true
   echo "Done"
   # The enrollment token and the registry login live only in this file: it has served its purpose.
   if [ -f "$0" ]; then shred -u "$0" 2>/dev/null || rm -f "$0"; fi

@@ -745,29 +745,6 @@ def test_one_member_of_a_stage_is_enough_and_the_other_is_retried_after_its_back
     run(go())
 
 
-def test_every_new_connection_is_opened_through_all_active_pathways_and_one_carries_it():
-    async def go():
-        echo, eport = await echo_server()
-        a, b = StagePath("wireguard", 1, group="wireguard"), StagePath("tailscale-wss", 1, group="tailscale")
-        sup = make_sup([a, b], eport, Clock())
-        await sup.tick()
-        seen = {"a": 0, "b": 0}
-        for p, k in ((a, "a"), (b, "b")):  # replace each pathway's proxy with one that counts the attempt and hangs up
-            p.server.close()
-
-            async def h(r, w, k=k):
-                seen[k] += 1
-                w.close()
-            p.server = await asyncio.start_server(h, "127.0.0.1", 0)
-            p.port = p.server.sockets[0].getsockname()[1]
-        with __import__("pytest").raises((agent.SocksError, OSError)):
-            await sup.connect("127.0.0.1", eport)  # both hang up, so it fails, but both were tried
-        assert seen == {"a": 1, "b": 1}  # both pathways were asked
-        a.server.close()
-        b.server.close()
-    run(go())
-
-
 def test_traffic_falls_back_to_the_other_active_pathway_and_a_lost_one_leaves_the_rest():
     async def go():
         echo, eport = await echo_server()
@@ -815,20 +792,111 @@ def test_wireguard_wss_upgrades_to_the_wireguard_stage_without_two_wg0s_at_once(
     run(go())
 
 
-def test_probes_measure_each_pathway_and_the_faster_one_wins_a_tie():
+def two_up(tmp_path=None, **kw):
+    async def build():
+        echo, eport = await echo_server()
+        a, b = StagePath("wireguard", 1, group="wireguard"), StagePath("tailscale-wss", 1, group="tailscale")
+        sup = make_sup([a, b], eport, Clock(), preferred_path=str(tmp_path / "pref.json") if tmp_path else None, **kw)
+        await sup.tick()
+        return sup, a, b, eport
+    return build
+
+
+async def served_by(sup, eport, paths):
+    """Which pathway's proxy took a new connection: count accepts by swapping in counting proxies."""
+    seen = {}
+    for p in paths:
+        p.server.close()
+
+        async def h(r, w, name=p.name):  # a SOCKS5 server that says yes to everything, and counts
+            seen[name] = seen.get(name, 0) + 1
+            n = (await r.readexactly(2))[1]
+            await r.readexactly(n)
+            w.write(b"\x05\x00")
+            _, _, _, atyp = await r.readexactly(4)
+            await agent.read_addr(r, atyp)
+            await r.readexactly(2)
+            w.write(b"\x05\x00\x00\x01\x00\x00\x00\x00\x00\x00")
+            await asyncio.sleep(0.05)
+            w.close()
+        p.server = await asyncio.start_server(h, "127.0.0.1", 0)
+        p.port = p.server.sockets[0].getsockname()[1]
+    _, w = await sup.connect("127.0.0.1", eport)
+    w.close()
+    for p in paths:
+        p.server.close()
+    return seen
+
+
+def test_new_connections_use_tailscale_wss_by_default_and_only_that_one(tmp_path):
+    async def go():
+        sup, a, b, eport = await two_up(tmp_path)()
+        assert [p.name for p in sup.actives] == ["wireguard", "tailscale-wss"]  # both stay up
+        assert sup.status()["selected"] == "tailscale-wss" and sup.status()["preferred"] == "tailscale-wss"
+        assert await served_by(sup, eport, [a, b]) == {"tailscale-wss": 1}  # one pathway, not a race
+    run(go())
+
+
+def test_pick_switches_the_carrying_pathway_survives_a_restart_and_default_undoes_it(tmp_path):
+    import pytest
+
+    async def go():
+        sup, a, b, eport = await two_up(tmp_path)()
+        assert sup.pick("wireguard") == "wireguard" and sup.status()["selected"] == "wireguard"
+        assert await served_by(sup, eport, [a, b]) == {"wireguard": 1}
+        with pytest.raises(ValueError, match="no pathway named"):
+            sup.pick("nope")
+        sup2 = make_sup([a, b], eport, Clock(), preferred_path=str(tmp_path / "pref.json"))  # an agent restart
+        assert sup2.preferred == "wireguard"
+        assert sup.pick("default") == "tailscale-wss" and not (tmp_path / "pref.json").exists()
+    run(go())
+
+
+def test_pick_refuses_a_pathway_that_is_not_up_and_a_missing_choice_falls_back(tmp_path):
+    import pytest
+
+    async def go():
+        echo, eport = await echo_server()
+        a, b = StagePath("wireguard", 1, group="wireguard", fail_start=True), StagePath("tailscale-wss", 1, group="tailscale")
+        sup = make_sup([a, b], eport, Clock(), preferred="wireguard")
+        await sup.tick()
+        assert [p.name for p in sup.actives] == ["tailscale-wss"]
+        assert sup.status()["selected"] == "tailscale-wss"  # the preferred one is not up: the best that is carries
+        with pytest.raises(ValueError, match="wireguard is not up"):
+            sup.pick("wireguard")
+        await b.stop()
+    run(go())
+
+
+def test_control_api_lists_and_picks_over_http(tmp_path):
+    async def go():
+        sup, a, b, eport = await two_up(tmp_path)()
+        fe = agent.FrontEnd(sup)
+        srv = await asyncio.start_server(fe.status, "127.0.0.1", 0)
+        port = srv.sockets[0].getsockname()[1]
+
+        async def call(method, path, body=b""):
+            r, w = await asyncio.open_connection("127.0.0.1", port)
+            w.write(f"{method} {path} HTTP/1.1\r\nHost: x\r\nContent-Length: {len(body)}\r\n\r\n".encode() + body)
+            raw = await r.read()
+            head, _, payload = raw.partition(b"\r\n\r\n")
+            return int(head.split()[1]), __import__("json").loads(payload)
+        assert (await call("GET", "/"))[1]["selected"] == "tailscale-wss"
+        assert await call("POST", "/path", b'{"name":"wireguard"}') == (200, {"ok": True, "selected": "wireguard"})
+        code, obj = await call("POST", "/path", b'{"name":"wss-tunnel"}')
+        assert code == 409 and "no pathway named" in obj["error"]
+        assert (await call("GET", "/"))[1]["selected"] == "wireguard"
+        srv.close()
+    run(go())
+
+
+def test_probes_measure_each_pathway():
     async def go():
         echo, eport = await echo_server()
         a, b = StagePath("wireguard", 1, group="wireguard"), StagePath("tailscale-wss", 1, group="tailscale")
         sup = make_sup([a, b], eport, Clock())
         await sup.tick()
         assert set(sup.rtt) == {"wireguard", "tailscale-wss"} and sup.info["wireguard"]["rtt_ms"] >= 0
-        sup.rtt.update({"wireguard": 0.300, "tailscale-wss": 0.020})  # wireguard has become the slow one
-        st = sup.status()
-        assert st["fastest"] == "tailscale-wss" and st["active"] == "wireguard"  # priority order is unchanged, speed is not
-        r, w = await sup.connect("127.0.0.1", eport)
-        w.write(b"y")
-        assert await r.readexactly(1) == b"y"
-        w.close()
         for p in (a, b):
             await p.stop()
     run(go())

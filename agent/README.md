@@ -57,6 +57,12 @@ curl -s localhost:9099                                 # which pathway won, tunn
 Use an **ephemeral, pre-authorized, tagged** Tailscale key (`tag:agent`) so dead agents disappear from the tailnet.
 `TUN` defaults to `auto`: a real `tailscale0` when `/dev/net/tun` and `NET_ADMIN` are present, userspace otherwise.
 
+## The `vmd1` CLI (on the host)
+
+`vmd1 agent path list | path pick <name|default> | down | up` (source: github.com/vmd1/cli, a modular CLI that `nodectl` will join). `path` uses the loopback
+status API above; `down` / `up` are `docker compose down` / `up -d` on `/opt/tunnel-agent/compose.yml`. The provisioning script copies the binary out of the agent image
+to `/usr/local/bin/vmd1`.
+
 ## Provisioning a server (Debian / Ubuntu)
 
 ```bash
@@ -219,10 +225,11 @@ Two more pathways, placed to prefer the cheapest route:
 
 **Order and stages.** Pathways are tried in stages: 1. `tailscale`; 2. `wireguard` **and** `tailscale-wss` together; 3. `wireguard-wss`
 (one per domain, in turn); then `tailscale-wss-alt*` / `tailscale-wss-N`, then `wss-tunnel*`. A stage starts all its members at the same time and
-**keeps every one that comes up**: with both `wireguard` and `tailscale-wss` up, **every new connection is opened through both at once and the faster one
-carries it**: whichever connects first, with ties going to the pathway whose probes measured the lower round-trip time (`rtt_ms` per pathway and
-`fastest` in the status). The slower attempt is closed, so the speed of each path is judged afresh for every connection. If one of them dies the other carries on while the lost one is retried (10 s backoff,
-growing to 5 min). Status lists them in `active_all` (`active` is the preferred one) and merges their `reachable_at` entries. The two can run
+**keeps every one that comes up**. When two are up, **one carries new connections** (the *selected* pathway; the other is a hot standby): by default
+`tailscale-wss` (`PREFERRED_PATHWAY`), and the host's `vmd1 agent path pick <name>` changes it (it survives a restart; `pick default` undoes it).
+If the selected pathway cannot connect, or drops, the next active one takes over, and a lost pathway is retried (10 s backoff, growing to 5 min).
+Status has `active_all`, `selected`, `preferred` and `rtt_ms` per pathway, and merges the `reachable_at` entries; `vmd1 agent path list` shows it as a table.
+The control API is `POST /path {"name": ...}` on the loopback status listener (`STATUS_LISTEN`). The two can run
 together because `wireguard` dials from its own address and a policy rule (priority 5000, table 51820) sends that source through `wg0`, so
 `tailscale0` (TUN mode) cannot capture its traffic and hide a dead link. `wireguard` and `wireguard-wss` share `wg0`, so they never run together. It needs
 `NET_ADMIN` (not `/dev/net/tun`) and the kernel's wireguard module; without them the pathways are skipped. Use `network_mode: host` to mean the host: the bridge forwards to the agent's
