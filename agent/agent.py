@@ -30,9 +30,118 @@ import yaml
 
 import autotrust
 import dnsproxy
+import netmark
 
 TRUST = {"enabled": False}  # result of autotrust.run(): which CA (if any) tailscaled additionally trusts
 log = logging.getLogger("tunnel-agent")
+
+TAILNET_V4, TAILNET_V6 = "100.64.0.0/10", "fd7a:115c:a1e0::/48"
+EXIT_NODE_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:-]{0,252}$")
+
+
+def parse_routes(value):
+    """Subnet routes to advertise: a list or a comma/space separated string of CIDRs -> normalised, sorted, unique."""
+    items = value.replace(",", " ").split() if isinstance(value, str) else list(value or [])
+    out = set()
+    for it in items:
+        try:
+            net = ipaddress.ip_network(str(it).strip(), strict=False)
+        except ValueError:
+            raise ValueError(f"{it!r} is not a network (use CIDR, e.g. 192.168.1.0/24)") from None
+        if net.prefixlen == 0:
+            raise ValueError(f"{it} is a default route: use the exit node setting for that")
+        out.add(str(net))
+    return sorted(out, key=lambda n: (":" in n, ipaddress.ip_network(n)))
+
+
+class TsPrefs:
+    """Tailscale settings the host CLI controls at run time (`vmd1 agent exit-node ...`, `routes ...`): which node is the exit
+    node and which subnet routes this node advertises. Only the tailscale / tailscale-wss pathways use them. They are saved in the
+    state dir, so a restart keeps them; the first start takes EXIT_NODE and ADVERTISE_ROUTES from the environment."""
+
+    def __init__(self, path=None, exit_node="", routes=()):
+        self.path, self.exit_node, self.routes = path, exit_node or "", list(routes)
+        self.warnings = []
+        if path:
+            try:
+                with open(path) as f:
+                    d = json.load(f)
+                self.exit_node = str(d.get("exit_node") or "")
+                self.routes = parse_routes(d.get("advertise_routes") or [])
+            except (OSError, ValueError, TypeError, AttributeError):
+                pass
+
+    def save(self):
+        if not self.path:
+            return
+        try:
+            os.makedirs(os.path.dirname(self.path), exist_ok=True)
+            with open(self.path, "w") as f:
+                json.dump({"exit_node": self.exit_node, "advertise_routes": self.routes}, f)
+        except OSError as e:
+            log.warning("could not remember the Tailscale settings: %s", e)
+
+    def snapshot(self):
+        return {"exit_node": self.exit_node, "advertise_routes": list(self.routes)}
+
+    def restore(self, snap):
+        self.exit_node, self.routes = snap["exit_node"], list(snap["advertise_routes"])
+
+    def flags(self, tun, up=False):
+        """`tailscale up|set` flags for these settings. Always complete, because `up` refuses to change a saved setting it is
+        not told about. An exit node needs a real tailscale0 (TUN); in userspace mode it is left out. `up` runs before tailscaled
+        has a netmap, so it cannot resolve any exit node (name or IP): it clears it, and apply_prefs sets it with `tailscale set`
+        as soon as tailscaled is up."""
+        exit_node = self.exit_node if tun and not up else ""
+        return [f"--exit-node={exit_node}", f"--exit-node-allow-lan-access={'true' if exit_node else 'false'}",
+                f"--advertise-routes={','.join(self.routes)}"]
+
+
+TS_PREFS = TsPrefs()
+
+
+def forwarding_warnings(routes):
+    """Subnet routing in TUN mode relies on the host forwarding packets; the container cannot switch that on itself."""
+    out = []
+    for fam, f in (("4", "/proc/sys/net/ipv4/ip_forward"), ("6", "/proc/sys/net/ipv6/conf/all/forwarding")):
+        if any((":" in r) == (fam == "6") for r in routes):
+            try:
+                if open(f).read().strip() != "1":
+                    out.append(f"IPv{fam} forwarding is off on the host: run `sudo vmd1 agent routes set ...` or sysctl it on")
+            except OSError:
+                pass
+    return out
+
+
+async def apply_snat(routes):
+    """TUN mode runs tailscaled with --netfilter-mode=off, so it never masquerades. Packets from the tailnet to an advertised
+    subnet would reach the LAN hosts with a 100.x source they cannot answer. Masquerade exactly those, in our own chain."""
+    warn = []
+    for tool, src, fam in (("iptables", TAILNET_V4, "4"), ("ip6tables", TAILNET_V6, "6")):
+        mine = [r for r in routes if (":" in r) == (fam == "6")]
+
+        async def ipt(*a):
+            p = await asyncio.create_subprocess_exec(tool, "-w", "5", "-t", "nat", *a, stdout=asyncio.subprocess.PIPE,
+                                                     stderr=asyncio.subprocess.STDOUT)
+            out, _ = await p.communicate()
+            return p.returncode, out.decode(errors="replace").strip()
+        try:
+            await ipt("-N", "TA-SNAT")
+            rc, _ = await ipt("-C", "POSTROUTING", "-j", "TA-SNAT")
+            if rc != 0 and mine:
+                rc, out = await ipt("-I", "POSTROUTING", "1", "-j", "TA-SNAT")
+                if rc != 0:
+                    warn.append(f"{tool}: could not hook the masquerade chain: {out[-120:]}")
+                    continue
+            await ipt("-F", "TA-SNAT")
+            for r in mine:
+                rc, out = await ipt("-A", "TA-SNAT", "-s", src, "-d", r, "-j", "MASQUERADE")
+                if rc != 0:
+                    warn.append(f"{tool}: masquerade for {r} failed: {out[-120:]}")
+        except OSError as e:
+            if mine:
+                warn.append(f"{tool} is not available, so LAN hosts may not answer the tailnet: {e}")
+    return warn
 
 
 class SocksError(Exception):
@@ -124,7 +233,7 @@ async def reachable(host, port, tls=False, sni=None, timeout=6.0) -> bool:
         ctx.check_hostname, ctx.verify_mode = False, ssl.CERT_NONE
     try:
         r, w = await asyncio.wait_for(
-            asyncio.open_connection(host, port, ssl=ctx, server_hostname=(sni or host) if tls else None), timeout)
+            netmark.open_connection(host, port, ssl=ctx, server_hostname=(sni or host) if tls else None), timeout)
         w.close()
         return True
     except (OSError, ssl.SSLError, asyncio.TimeoutError):
@@ -147,7 +256,7 @@ async def tls_verifies(url, sni=None, timeout=6.0) -> bool:
     u = urlparse(url)
     try:
         _, w = await asyncio.wait_for(
-            asyncio.open_connection(u.hostname, u.port or 443, ssl=ssl.create_default_context(),
+            netmark.open_connection(u.hostname, u.port or 443, ssl=ssl.create_default_context(),
                                     server_hostname=sni or u.hostname), timeout)
         w.close()
         return True
@@ -248,13 +357,14 @@ class TailscalePath(ProcPathway):
         self.cfg = cfg
         self.group = "tailscale"
         self.aux_port = 0  # local HTTP proxy port of the helper tunnel when cfg["via"] is set
+        self.sock = None   # tailscaled's control socket, once started
 
     def via_argv(self, verify=None):
         """The wstunnel helper for `via:` pathways: a local HTTP proxy whose traffic leaves through the tunnel."""
         v = self.cfg["via"]
         argv = ["wstunnel", "client", "--no-color", "--log-lvl", v.get("log_level", "WARN"),
                 "-L", f"http://127.0.0.1:{self.aux_port}", "--http-upgrade-path-prefix", v["secret"],
-                *tls_args(v["url"], v, verify)]
+                *netmark.wstunnel_args(), *tls_args(v["url"], v, verify)]
         if v.get("sni"):
             argv += ["--tls-sni-override", v["sni"]]
         if v.get("host_header"):
@@ -289,7 +399,7 @@ class TailscalePath(ProcPathway):
     async def start(self):
         c = self.cfg
         state = c.get("state_dir", "/var/lib/tailscale")
-        sock = f"/tmp/tailscaled-{self.name}.sock"
+        sock = self.sock = f"/tmp/tailscaled-{self.name}.sock"
         os.makedirs(state, exist_ok=True)
         if c.get("via"):
             verify, self.tls = await decide_verify(c["via"]["url"], c["via"], self.name)
@@ -322,6 +432,7 @@ class TailscalePath(ProcPathway):
             up.append("--netfilter-mode=off")
         if c.get("accept_routes"):
             up.append("--accept-routes")
+        up += TS_PREFS.flags(self.tun, up=True)
         p = await asyncio.create_subprocess_exec(*up, stdout=asyncio.subprocess.PIPE,
                                                  stderr=asyncio.subprocess.STDOUT)
         try:
@@ -331,6 +442,13 @@ class TailscalePath(ProcPathway):
             raise RuntimeError("tailscale up timed out (control plane unreachable?)") from None
         if p.returncode != 0:
             raise RuntimeError("tailscale up failed: " + out.decode(errors="replace").strip()[-200:])
+        try:
+            if TS_PREFS.exit_node and self.tun:
+                await self.wait_netmap()  # an exit node can only be resolved once tailscaled has its peers
+            await self.apply_prefs()
+        except RuntimeError as e:  # a stale exit node name must not cost us the pathway
+            TS_PREFS.warnings.append(f"could not apply the saved exit node / routes: {e}")
+            log.warning("%s: %s", self.name, TS_PREFS.warnings[-1])
         if self.expose and not self.tun:
             # Userspace mode has no kernel route to local ports, so inbound tailnet connections are only
             # delivered where `tailscale serve` says. Reset first so removed ports do not linger in the state dir.
@@ -348,6 +466,47 @@ class TailscalePath(ProcPathway):
             raise RuntimeError(f"tailscale {args[0]} timed out") from None
         if p.returncode != 0:
             raise RuntimeError(f"tailscale {' '.join(args)} failed: " + out.decode(errors="replace").strip()[-200:])
+        return out.decode(errors="replace")
+
+    async def after_prefs(self):
+        """Host-side work that goes with the exit node / subnet route settings (TUN mode only)."""
+        TS_PREFS.warnings = []
+        if self.cfg.get("tun") and TS_PREFS.routes:
+            TS_PREFS.warnings += forwarding_warnings(TS_PREFS.routes)
+        if self.tun:
+            TS_PREFS.warnings += await apply_snat(TS_PREFS.routes)
+        if TS_PREFS.exit_node and not self.tun:
+            TS_PREFS.warnings.append("the exit node is not used: it needs TUN mode (NET_ADMIN and /dev/net/tun)")
+
+
+    async def wait_netmap(self, timeout=30.0):
+        """Wait until tailscaled is Running and knows its peers (`tailscale set --exit-node=<name>` needs them)."""
+        end = time.monotonic() + timeout
+        while time.monotonic() < end:
+            try:
+                d = json.loads(await self._ts(self.sock, "status", "--json"))
+                if d.get("BackendState") == "Running" and d.get("Peer"):
+                    return
+            except (RuntimeError, ValueError, OSError):
+                pass
+            await asyncio.sleep(1)
+
+    async def apply_prefs(self):
+        """Switch the running tailscaled to the current TS_PREFS (`tailscale set`; no re-login)."""
+        await self._ts(self.sock, "set", *TS_PREFS.flags(self.tun))
+        await self.after_prefs()
+
+    async def live(self):
+        """What tailscaled reports right now: the exit node in use and whether the control plane approved the routes."""
+        try:
+            d = json.loads(await self._ts(self.sock, "status", "--json"))
+        except (RuntimeError, ValueError, OSError):
+            return None
+        ex = d.get("ExitNodeStatus") or {}
+        me = d.get("Self") or {}
+        return {"exit_node_in_use": bool(ex), "exit_node_online": ex.get("Online") if ex else None,
+                "exit_node_ips": ex.get("TailscaleIPs") or [], "routes_approved": me.get("PrimaryRoutes") or [],
+                "tailscale_ips": me.get("TailscaleIPs") or []}
 
     @property
     def tun(self):
@@ -411,7 +570,7 @@ class WireGuardPath(ProcPathway):
             verify, self.tls = await decide_verify(v["url"], v, self.name)
             argv = ["wstunnel", "client", "--no-color", "--log-lvl", v.get("log_level", "WARN"),
                     "-L", f"udp://127.0.0.1:{self.aux_port}:{c['target']}?timeout_sec=0",
-                    "--http-upgrade-path-prefix", v["secret"], *tls_args(v["url"], v, verify)]
+                    "--http-upgrade-path-prefix", v["secret"], *netmark.wstunnel_args(), *tls_args(v["url"], v, verify)]
             if v.get("sni"):
                 argv += ["--tls-sni-override", v["sni"]]
             if v.get("host_header"):
@@ -519,7 +678,7 @@ class WstunnelPath(ProcPathway):
             # holding the separate client secret. The port must be in this agent's slice on the gateway.
             argv += ["-R", f"tcp://127.0.0.1:{e['gateway_port']}:{e['target']}"]
         verify, self.tls = await decide_verify(c["url"], c, self.name)
-        argv += tls_args(c["url"], c, verify)
+        argv += netmark.wstunnel_args() + tls_args(c["url"], c, verify)
         if c.get("sni"):
             argv += ["--tls-sni-override", c["sni"]]
         if c.get("host_header"):
@@ -865,9 +1024,53 @@ class Supervisor:
                 "active_all": [p.name for p in self.actives],
                 "selected": self.carrying().name if self.actives else None, "preferred": self.preferred,
                 "reachable_at": {k: v for p in reversed(self.actives) for k, v in p.endpoints().items()},
-                "auto_trust_ca": TRUST,
+                "auto_trust_ca": TRUST, "tailscale": {**TS_PREFS.snapshot(), "warnings": TS_PREFS.warnings},
                 "pathways": {n: {**i, "retry_in_s": max(0, int(i["retry_at"] - now)), "tunnel": self._tunnel(n), "tls": self._tls(n)}
                              for n, i in self.info.items()}}
+
+    def _ts_paths(self):
+        return [p for p in self.pathways if isinstance(p, TailscalePath)]
+
+    async def tailscale_set(self, exit_node=None, routes=None):
+        """Change the exit node and/or the advertised subnet routes of every running tailscale pathway (`vmd1 agent exit-node`,
+        `vmd1 agent routes`). None leaves a setting alone; "" or [] clears it. All or nothing: a refusal by tailscaled puts the
+        old settings back. With no tailscale pathway up the new settings are saved and used when one starts."""
+        new = TS_PREFS.snapshot()
+        if exit_node is not None:
+            exit_node = str(exit_node).strip()
+            if exit_node and not EXIT_NODE_RE.match(exit_node):
+                raise ValueError(f"{exit_node!r} is not a node name or tailnet IP")
+            new["exit_node"] = exit_node
+        if routes is not None:
+            new["advertise_routes"] = parse_routes(routes)
+        configured = self._ts_paths()
+        if not configured:
+            raise ValueError("this agent has no tailscale pathway (the exit node and subnet routes are for tailscale and tailscale-wss)")
+        if new["exit_node"] and not any(p.tun for p in configured):
+            raise ValueError("an exit node needs TUN mode: run the agent with NET_ADMIN and /dev/net/tun (the default compose file does)")
+        old = TS_PREFS.snapshot()
+        TS_PREFS.restore(new)
+        done = []
+        try:
+            for p in self.actives:
+                if isinstance(p, TailscalePath):
+                    await p.apply_prefs()
+                    done.append(p)
+        except RuntimeError as e:
+            TS_PREFS.restore(old)
+            for p in done:
+                try:
+                    await p.apply_prefs()
+                except RuntimeError:
+                    pass
+            raise ValueError(str(e)) from None
+        TS_PREFS.save()
+        return {"ok": True, "applied_to": [p.name for p in done], **TS_PREFS.snapshot(), "warnings": TS_PREFS.warnings}
+
+    async def tailscale_status(self):
+        up = next((p for p in self.actives if isinstance(p, TailscalePath)), None)
+        return {"ok": True, **TS_PREFS.snapshot(), "warnings": TS_PREFS.warnings, "pathway": up.name if up else None,
+                "live": await up.live() if up else None}
 
     def _tls(self, name):
         return getattr(next(x for x in self.pathways if x.name == name), "tls", None)
@@ -942,6 +1145,18 @@ class FrontEnd:
             try:
                 chosen = self.sup.pick(json.loads(body)["name"])
                 obj = {"ok": True, "selected": chosen}
+            except (ValueError, KeyError, TypeError) as e:
+                code, obj = 409, {"ok": False, "error": str(e)}
+        elif path.rstrip("/") == "/tailscale" and method in ("GET", "POST"):
+            # POST {"exit_node": "name|ip|" , "advertise_routes": ["cidr", ...]}: either key may be left out.
+            try:
+                if method == "POST":
+                    req = json.loads(body)
+                    if not isinstance(req, dict) or not ({"exit_node", "advertise_routes"} & req.keys()):
+                        raise ValueError("send exit_node and/or advertise_routes")
+                    obj = await self.sup.tailscale_set(req.get("exit_node"), req.get("advertise_routes"))
+                else:
+                    obj = await self.sup.tailscale_status()
             except (ValueError, KeyError, TypeError) as e:
                 code, obj = 409, {"ok": False, "error": str(e)}
         else:
@@ -1086,6 +1301,9 @@ def config_from_env(env):
       TS_STATE_DIR      default /var/lib/tailscale (a volume there is optional, see README)
       PREFERRED_PATHWAY which active pathway carries new connections when several are up (default tailscale-wss); change it
                         on the host with `vmd1 agent path pick <name>`
+      EXIT_NODE         tailnet node (name or IP) that carries this host's internet traffic; ADVERTISE_ROUTES: comma list of subnets
+                        this node routes for the tailnet. Both for the tailscale / tailscale-wss pathways only (the exit node
+                        needs TUN mode), first start only: afterwards `vmd1 agent exit-node ...` / `vmd1 agent routes ...` rule
       PATHWAY_MEMORY_TTL  seconds a restart starts with the pathway that worked last (default 21600; 0 = always start from the top)
       SOCKS_LISTEN, STATUS_LISTEN, UPGRADE_INTERVAL, PROBE_INTERVAL, LOG_LEVEL
     """
@@ -1173,6 +1391,8 @@ def config_from_env(env):
     cfg["memory_path"] = os.path.join(base["state_dir"], "last-pathway.json")
     cfg["preferred"] = get("PREFERRED_PATHWAY", "tailscale-wss")
     cfg["preferred_path"] = os.path.join(base["state_dir"], "preferred-pathway.json")
+    cfg["ts_prefs_path"] = os.path.join(base["state_dir"], "tailscale-prefs.json")
+    cfg["exit_node"], cfg["advertise_routes"] = get("EXIT_NODE", ""), parse_routes(get("ADVERTISE_ROUTES", ""))
     cfg["memory_ttl"] = int(get("PATHWAY_MEMORY_TTL", 21600))
     for k, name in (("UPGRADE_INTERVAL", "upgrade_interval"), ("PROBE_INTERVAL", "probe_interval")):
         if get(k):
@@ -1278,6 +1498,8 @@ def main():
             cfg = yaml.safe_load(f)
     else:
         cfg = config_from_env(os.environ)
+    # Exit node + subnet routes: the saved settings (`vmd1 agent exit-node|routes`) win over the environment.
+    TS_PREFS.__init__(cfg.get("ts_prefs_path"), cfg.get("exit_node"), parse_routes(cfg.get("advertise_routes")))
     # Opt-in: look for a TLS-inspecting network and let tailscaled (only) trust its CA. See autotrust.py.
     setting = cfg.get("auto_trust_ca", os.environ.get("AUTO_TRUST_CA", "false"))
     if autotrust.parse_setting(setting)[0]:

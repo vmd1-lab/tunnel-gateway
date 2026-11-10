@@ -12,6 +12,7 @@ resolvers and are never sent to a public DoH server.
 """
 import asyncio
 import logging
+import netmark
 import os
 import random
 import ssl
@@ -194,7 +195,7 @@ async def udp_query(ip, port, wire, timeout):
 
 async def tcp_query(ip, port, wire, timeout):
     async def go():
-        r, w = await asyncio.open_connection(ip, port)
+        r, w = await netmark.open_connection(ip, port)
         try:
             w.write(struct.pack("!H", len(wire)) + wire)
             await w.drain()
@@ -262,7 +263,7 @@ class DohUpstream(Upstream):
         raise last or RuntimeError("no address")
 
     async def _post(self, ip, wire):
-        r, w = await asyncio.open_connection(ip, self.port, ssl=self.stub.ssl_ctx, server_hostname=self.host)
+        r, w = await netmark.open_connection(ip, self.port, ssl=self.stub.ssl_ctx, server_hostname=self.host)
         try:
             if w.get_extra_info("ssl_object").selected_alpn_protocol() == "h2":
                 return await self._post_h2(r, w, wire)
