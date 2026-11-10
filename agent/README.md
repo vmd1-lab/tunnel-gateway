@@ -59,7 +59,7 @@ Use an **ephemeral, pre-authorized, tagged** Tailscale key (`tag:agent`) so dead
 
 ## The `vmd1` CLI (on the host)
 
-`vmd1 agent path list | path pick <name|default> | down | up` (source: github.com/vmd1/cli, a modular CLI that `nodectl` will join). `path` uses the loopback
+`vmd1 agent path list | path pick <name|default> | exit-node ... | routes ... | down | up` (source: github.com/vmd1/cli, a modular CLI that `nodectl` will join). `path` uses the loopback
 status API above; `down` / `up` are `docker compose down` / `up -d` on `/opt/tunnel-agent/compose.yml`. The provisioning script pulls the scratch image `registry.example.com/vmd1` (published by that repo's Release workflow) with the shared pull account and copies
 the binary to `/usr/local/bin/vmd1`; without registry credentials, or if the pull fails, it is skipped.
 
@@ -84,6 +84,32 @@ It also creates the admin user (key-only, passwordless sudo), installs Docker, a
 `registry.example.com` with the shared pull account and pulls `registry.example.com/tunnel-agent` (CI mirrors the image there when the repository secrets
 `REGISTRY_USERNAME` / `REGISTRY_PASSWORD` are set), and it installs the `vmd1` CLI from `registry.example.com/vmd1`. The output ends with the active
 pathway(s) and `Done`. The key is in the URL, so it lands in logs along the path; the 3 uses and the expiry are what limit that.
+
+## Exit node and subnet routes (`tailscale` / `tailscale-wss` only)
+
+Two Tailscale settings you change at run time from the host, with the `vmd1` CLI:
+
+```
+vmd1 agent exit-node set <node|ip>   # this host's internet traffic leaves through that tailnet node
+vmd1 agent exit-node show | clear
+vmd1 agent routes set|add|remove <cidr>...   # subnets this host advertises to the tailnet
+vmd1 agent routes list | clear
+```
+
+They are saved in the state dir (`tailscale-prefs.json`), so a restart keeps them; `EXIT_NODE` and `ADVERTISE_ROUTES` only seed the first
+start. The WireGuard and wstunnel pathways ignore both. The agent reports them under `tailscale` in its status, and `GET /tailscale`
+adds what tailscaled says (is the exit node in use and online, which routes the tailnet approved).
+
+- **Exit node** needs TUN mode (`NET_ADMIN` and `/dev/net/tun`, the default compose file). The agent keeps its own connections off the exit
+  node: its sockets and wstunnel carry Tailscale's bypass mark (`netmark.py`, `--socket-so-mark`), and the local network stays reachable
+  (`--exit-node-allow-lan-access`). The node must offer itself as an exit node and your ACL must let this device use it. All of this traffic
+  rides the wss relay under `tailscale-wss`, so expect it to be slow. A saved exit node that no longer exists is reported as a warning and
+  does not stop the pathway. `up` cannot resolve an exit node before tailscaled has its peers, so the agent applies it with `tailscale set`
+  once they are there.
+- **Subnet routes** work in both modes. In TUN mode the host must forward packets and masquerade the tailnet's source addresses (tailscaled
+  runs with `--netfilter-mode=off`): `vmd1 agent routes ...` switches on IP forwarding on the host (needs root; saved in
+  `/etc/sysctl.d/99-vmd1-agent.conf`) and the agent keeps a `TA-SNAT` chain in the nat table (`iptables` is in the image). Routes still have to
+  be approved in the admin console or by ACL `autoApprovers`.
 
 ## State
 

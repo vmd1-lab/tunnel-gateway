@@ -919,3 +919,174 @@ def test_a_stage_chain_falls_back_to_the_next_domain_and_keeps_wireguard_beside_
         for p in (wg, edge):
             await p.stop()
     run(go())
+
+
+# ---- exit node and subnet routes (tailscale pathways only) -------------------------------------------------------
+
+def test_parse_routes_normalises_and_refuses_junk_and_default_routes():
+    import pytest
+    assert agent.parse_routes("192.168.1.5/24, 10.0.0.0/8 192.168.1.0/24") == ["10.0.0.0/8", "192.168.1.0/24"]
+    assert agent.parse_routes(["fd00::1/64", "10.1.0.0/16"]) == ["10.1.0.0/16", "fd00::/64"]
+    assert agent.parse_routes("") == [] and agent.parse_routes(None) == []
+    with pytest.raises(ValueError, match="not a network"):
+        agent.parse_routes("nonsense")
+    with pytest.raises(ValueError, match="default route"):
+        agent.parse_routes("0.0.0.0/0")
+
+
+def test_ts_prefs_persist_and_flags_are_complete(tmp_path):
+    p = tmp_path / "ts.json"
+    prefs = agent.TsPrefs(str(p), "exit-1", ["10.0.0.0/8"])
+    assert prefs.flags(True) == ["--exit-node=exit-1", "--exit-node-allow-lan-access=true", "--advertise-routes=10.0.0.0/8"]
+    assert prefs.flags(False)[0] == "--exit-node="  # userspace mode has no exit node, but routes still go
+    prefs.exit_node, prefs.routes = "", ["10.0.0.0/8", "192.168.0.0/16"]
+    prefs.save()
+    again = agent.TsPrefs(str(p), "from-env", ["172.16.0.0/12"])  # the saved settings win over the environment
+    assert again.exit_node == "" and again.routes == ["10.0.0.0/8", "192.168.0.0/16"]
+    assert again.flags(True) == ["--exit-node=", "--exit-node-allow-lan-access=false", "--advertise-routes=10.0.0.0/8,192.168.0.0/16"]
+
+
+class FakeTs(agent.TailscalePath):
+    """A tailscale pathway whose tailscaled is replaced by a recorder (and an in-process SOCKS server)."""
+
+    def __init__(self, name, tun=True, refuse=None):
+        super().__init__(name, {"tun": tun, "hostname": "h"})
+        self.applied, self.refuse, self.server = [], refuse, None
+
+    async def start(self):
+        self.server, self.port = await fake_socks(False)
+
+    def alive(self):
+        return self.server is not None
+
+    async def stop(self):
+        if self.server:
+            self.server.close()
+            self.server = None
+
+    async def apply_prefs(self):
+        if self.refuse and agent.TS_PREFS.exit_node == self.refuse:
+            raise RuntimeError("invalid value: no node found in netmap")
+        self.applied.append(agent.TS_PREFS.snapshot())
+
+    async def live(self):
+        return {"exit_node_in_use": bool(agent.TS_PREFS.exit_node)}
+
+
+def test_tailscale_set_applies_saves_and_rolls_back_a_refusal(tmp_path):
+    import pytest
+
+    async def go():
+        echo, eport = await echo_server()
+        saved = agent.TS_PREFS
+        agent.TS_PREFS = agent.TsPrefs(str(tmp_path / "ts.json"))
+        try:
+            ts = FakeTs("tailscale-wss", refuse="bad-node")
+            sup = make_sup([ts], eport, Clock())
+            await sup.tick()
+            out = await sup.tailscale_set("exit-1", ["192.168.1.0/24"])
+            assert out["exit_node"] == "exit-1" and out["advertise_routes"] == ["192.168.1.0/24"] and out["applied_to"] == ["tailscale-wss"]
+            assert ts.applied[-1]["exit_node"] == "exit-1"
+            assert agent.TsPrefs(str(tmp_path / "ts.json")).exit_node == "exit-1"  # saved for the next start
+            with pytest.raises(ValueError, match="no node found"):
+                await sup.tailscale_set("bad-node")
+            assert agent.TS_PREFS.exit_node == "exit-1"  # the refusal changed nothing
+            out = await sup.tailscale_set(exit_node="")  # clear one, leave the other
+            assert out["exit_node"] == "" and out["advertise_routes"] == ["192.168.1.0/24"]
+            with pytest.raises(ValueError, match="not a network"):
+                await sup.tailscale_set(routes=["x"])
+            assert (await sup.tailscale_status())["live"] == {"exit_node_in_use": False}
+            await ts.stop()
+        finally:
+            agent.TS_PREFS = saved
+    run(go())
+
+
+def test_exit_node_needs_tun_and_a_tailscale_pathway_and_is_saved_when_none_is_up(tmp_path):
+    import pytest
+
+    async def go():
+        echo, eport = await echo_server()
+        saved = agent.TS_PREFS
+        agent.TS_PREFS = agent.TsPrefs(str(tmp_path / "ts.json"))
+        try:
+            userspace = make_sup([FakeTs("tailscale", tun=False)], eport, Clock())
+            with pytest.raises(ValueError, match="needs TUN"):
+                await userspace.tailscale_set("exit-1")
+            assert (await userspace.tailscale_set(routes="10.0.0.0/8"))["advertise_routes"] == ["10.0.0.0/8"]  # routes need no TUN
+            nothing = make_sup([FakePath("wireguard")], eport, Clock())
+            with pytest.raises(ValueError, match="no tailscale pathway"):
+                await nothing.tailscale_set("exit-1")
+            down = make_sup([FakeTs("tailscale")], eport, Clock())  # configured but not up: saved, used at the next start
+            out = await down.tailscale_set("exit-1")
+            assert out["exit_node"] == "exit-1" and out["applied_to"] == []
+        finally:
+            agent.TS_PREFS = saved
+    run(go())
+
+
+def test_control_api_tailscale_endpoint(tmp_path):
+    async def go():
+        echo, eport = await echo_server()
+        saved = agent.TS_PREFS
+        agent.TS_PREFS = agent.TsPrefs(str(tmp_path / "ts.json"))
+        try:
+            ts = FakeTs("tailscale")
+            sup = make_sup([ts], eport, Clock())
+            await sup.tick()
+            srv = await asyncio.start_server(agent.FrontEnd(sup).status, "127.0.0.1", 0)
+            port = srv.sockets[0].getsockname()[1]
+
+            async def call(method, path, body=b""):
+                r, w = await asyncio.open_connection("127.0.0.1", port)
+                w.write(f"{method} {path} HTTP/1.1\r\nHost: x\r\nContent-Length: {len(body)}\r\n\r\n".encode() + body)
+                raw = await r.read()
+                head, _, payload = raw.partition(b"\r\n\r\n")
+                return int(head.split()[1]), __import__("json").loads(payload)
+            code, obj = await call("POST", "/tailscale", b'{"exit_node":"exit-1","advertise_routes":["10.0.0.0/8"]}')
+            assert code == 200 and obj["exit_node"] == "exit-1"
+            code, obj = await call("GET", "/tailscale")
+            assert code == 200 and obj["advertise_routes"] == ["10.0.0.0/8"] and obj["pathway"] == "tailscale"
+            assert (await call("GET", "/"))[1]["tailscale"]["exit_node"] == "exit-1"
+            assert (await call("POST", "/tailscale", b"{}"))[0] == 409
+            assert (await call("POST", "/tailscale", b'{"advertise_routes":["0.0.0.0/0"]}'))[0] == 409
+            srv.close()
+            await ts.stop()
+        finally:
+            agent.TS_PREFS = saved
+    run(go())
+
+
+def test_netmark_marks_sockets_when_allowed(monkeypatch):
+    import netmark
+    monkeypatch.setattr(netmark, "_can", True)
+    assert netmark.wstunnel_args() == ["--socket-so-mark", str(0x80000)]
+    monkeypatch.setattr(netmark, "_can", False)
+    assert netmark.wstunnel_args() == []
+
+    async def go():
+        srv = await asyncio.start_server(lambda r, w: w.close(), "127.0.0.1", 0)
+        port = srv.sockets[0].getsockname()[1]
+        r, w = await netmark.open_connection("127.0.0.1", port)  # unmarked path still connects
+        w.close()
+        calls = []
+        real = netmark.socket.socket.setsockopt
+
+        def spy(self, level, opt, val, *a):
+            if opt == netmark.SO_MARK:
+                calls.append(val)
+                return None  # pretend the kernel took it (no NET_ADMIN needed in the test)
+            return real(self, level, opt, val, *a)
+        monkeypatch.setattr(netmark, "_can", True)
+        monkeypatch.setattr(netmark.socket.socket, "setsockopt", spy)
+        r, w = await netmark.open_connection("127.0.0.1", port)
+        w.close()
+        assert calls == [0x80000]
+        srv.close()
+    run(go())
+
+
+def test_tailscale_up_never_carries_the_exit_node_set_does(tmp_path):
+    prefs = agent.TsPrefs(str(tmp_path / "ts.json"), "exit-1")
+    assert prefs.flags(True, up=True)[:2] == ["--exit-node=", "--exit-node-allow-lan-access=false"]  # no netmap yet at `up`
+    assert prefs.flags(True)[:2] == ["--exit-node=exit-1", "--exit-node-allow-lan-access=true"]  # `set` on the running daemon
