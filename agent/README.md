@@ -75,7 +75,7 @@ Run the printed line on the server. `make-provision.sh` needs the `TunnelAgent` 
 and stores only its hash in `Secret enroll-<name>`. The coordination server answers `GET /setup/<key>` with the provisioning script (rendered from
 `kubernetes/resources/projects/tunnel-gateway/controller/provision.template.sh` and the shared settings in `Secret tunnel-enroll-common`, set with
 `scripts/set-enroll-common.sh`: Tailscale key, admin user and SSH key, registry pull account), only for a currently valid key. The script then `POST`s
-`{name, token}` to `https://coordination.<domain>/enroll` (each domain in turn, including the Cloudflare-proxied one), gets the whole `agent.env` back (the
+`{name, token}` to `https://coordination.<domain>/enroll` (each domain in turn), gets the whole `agent.env` back (the
 agent's own secrets, the shared Tailscale key and `CANARY`), and writes it to `/opt/tunnel-agent/agent.env` (mode 600). Fetching the script does not use a use;
 enrolling does, and the server refuses the key afterwards, after it expires, or when the agent is suspended. The script deletes itself when the agent is up;
 if something fails earlier a re-run of the same line works, and it does not spend another use once `agent.env` exists.
@@ -272,7 +272,3 @@ Limits: WireGuard inside wss is UDP over TCP (lower throughput, stalls under los
 ## Choosing a pathway: parallel checks and a remembered winner
 
 On every (re)connect the agent runs every pathway's pre-check at the same time (a slow or black-holed endpoint no longer delays the others), then tries the pathways in their configured order. The pathway that worked last is tried first, so a network where only the third domain works connects fast on every restart. The memory lives in `last-pathway.json` in the state directory and expires after `PATHWAY_MEMORY_TTL` seconds (default 21600, 6h; 0 forgets immediately). A remembered pathway whose pre-check now fails is skipped like any other.
-
-## Cloudflare fallback (`cf-coordination.vmd1.dev`)
-
-The last `TUNNEL_VIA_URL` entry, `wss://cf-coordination.vmd1.dev`, is proxied by Cloudflare. It helps on networks that block the cluster's IPs but allow Cloudflare. It only carries the unprivileged `tailscale-wss` pathways: a reverse-tunnel request sends no response headers until something connects, which Cloudflare cuts after ~100s, so the per-replica names are never proxied. Untested against a real blocking network.

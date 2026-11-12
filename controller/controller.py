@@ -56,7 +56,7 @@ class Config:
         self.gateway_hosts = [h.strip() for h in e.get(
             "GATEWAY_HOST", "coordination-{i}.vmd1.dev,coordination-{i}.848226.xyz,coordination-{i}.kmnet.uk").split(",") if h.strip()]
         # Any replica: the unprivileged pathways are stateless. A comma list is tried in order.
-        self.via_url = e.get("VIA_URL", "wss://coordination.vmd1.dev,wss://coordination.848226.xyz,wss://coordination.kmnet.uk,wss://cf-coordination.vmd1.dev")
+        self.via_url = e.get("VIA_URL", "wss://coordination.vmd1.dev,wss://coordination.848226.xyz,wss://coordination.kmnet.uk")
         lo, _, hi = e.get("PORT_RANGE", "20000-20999").partition("-")
         self.port_lo, self.port_hi = int(lo), int(hi)
         self.cidrs = [c.strip() for c in e.get("AGENT_CIDRS", "192.168.0.0/16,10.42.0.0/16,10.43.0.0/16").split(",") if c.strip()]
