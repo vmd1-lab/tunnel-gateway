@@ -5,6 +5,6 @@ LABEL org.opencontainers.image.source="https://github.com/vmd1-lab/tunnel-gatewa
       org.opencontainers.image.description="Homelab tunnel gateway controller: TunnelAgent credentials and wstunnel restrictions"
 ENV PYTHONUNBUFFERED=1 PYTHONDONTWRITEBYTECODE=1
 # /code is where controller.py looks for provision.template.sh by default.
-COPY --chmod=0644 controller.py sync.py provision.template.sh /code/
+COPY controller.py sync.py provision.template.sh /code/
 USER 65532:65532
 CMD ["python3", "-u", "/code/controller.py"]

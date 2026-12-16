@@ -62,8 +62,14 @@ jobs:
         with:
           context: controller
           platforms: ${{ matrix.platform }}
-          push: false
+          load: true
+          tags: tunnel-controller:ci
           provenance: false
+      # As the deployment runs it: uid 65532, both programs importable, the template where the controller looks for it.
+      - name: Smoke test
+        if: github.event_name == 'pull_request'
+        run: |
+          docker run --rm --read-only tunnel-controller:ci python3 -c 'import sys; sys.path.insert(0, "/code"); import controller, sync; open(controller.Config({}).setup_template).read()'
       - name: Build and push by digest
         id: push
         if: github.event_name == 'push'
@@ -73,6 +79,10 @@ jobs:
           platforms: ${{ matrix.platform }}
           provenance: false
           outputs: type=image,name=${{ env.IMAGE }},push-by-digest=true,name-canonical=true,push=true
+      - name: Smoke test the pushed image
+        if: github.event_name == 'push'
+        run: |
+          docker run --rm --read-only "$IMAGE@${{ steps.push.outputs.digest }}" python3 -c 'import sys; sys.path.insert(0, "/code"); import controller, sync; open(controller.Config({}).setup_template).read()'
       - name: Export digest
         if: github.event_name == 'push'
         run: |
