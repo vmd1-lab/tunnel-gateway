@@ -1,0 +1,171 @@
+name: Tunnel Bridge Image
+
+# tunnel-bridge (the lab bridge: a Tailscale device forwarding all ports to an agent over WireGuard) -> ghcr.io/<owner>/tunnel-bridge.
+# Pull requests: unit tests, plus (only when the Dockerfile or this workflow changed) one amd64 build and a smoke test of the
+# bundled binaries (nothing is pushed; arm64 is skipped to save runner minutes). Pushes to main: both architectures on native runners (no QEMU), each pushed by digest
+# and merged into one multi-arch tag (:latest and :<sha>).
+on:
+  pull_request:
+    paths:
+      - 'bridge/**'
+      - '!bridge/**/*.md'
+      - '.github/workflows/bridge-image.yaml'
+  push:
+    branches: [main]
+    paths:
+      - 'bridge/**'
+      - '!bridge/**/*.md'
+      - '.github/workflows/bridge-image.yaml'
+
+env:
+  REGISTRY: ghcr.io
+  IMAGE: ghcr.io/${{ github.repository_owner }}/tunnel-bridge
+
+# A newer push to a pull request supersedes its older runs; runs on main are never cancelled.
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    name: Unit tests
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - run: sh -n bridge/entrypoint.sh
+      - run: |
+          python3 - <<'PY'
+          import re,sys
+          s=open('bridge/entrypoint.sh').read()
+          assert 'set -eu' in s and 'DNAT' in s and 'MASQUERADE' in s
+          PY
+
+  # A pull request only builds the container when the Dockerfile (or this workflow) changed; Python changes get the unit tests.
+  # Pushes to main always build.
+  changes:
+    name: Detect container changes
+    runs-on: ubuntu-latest
+    outputs:
+      build: ${{ steps.diff.outputs.build }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          fetch-depth: 0
+      - id: diff
+        env:
+          EVENT: ${{ github.event_name }}
+          BASE_REF: ${{ github.base_ref }}
+        run: |
+          if [ "$EVENT" != "pull_request" ]; then
+            echo "build=true" >> "$GITHUB_OUTPUT"
+          elif git diff --name-only "origin/$BASE_REF...HEAD" | grep -Eq '^(bridge/Dockerfile|bridge/entrypoint\.sh|\.github/workflows/bridge-image\.yaml)$'; then
+            echo "build=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "build=false" >> "$GITHUB_OUTPUT"
+          fi
+
+  build:
+    name: Build (${{ matrix.arch }})
+    needs: [test, changes]
+    if: needs.changes.outputs.build == 'true'
+    runs-on: ${{ matrix.runner }}
+    permissions:
+      contents: read
+      packages: write
+    strategy:
+      fail-fast: false
+      matrix:
+        # Pull requests only validate on amd64 (one cheap runner); arm64 is built when the image is published on main.
+        include: ${{ fromJSON(github.event_name == 'pull_request' && '[{"arch":"amd64","platform":"linux/amd64","runner":"ubuntu-latest"}]' || '[{"arch":"amd64","platform":"linux/amd64","runner":"ubuntu-latest"},{"arch":"arm64","platform":"linux/arm64","runner":"ubuntu-24.04-arm"}]') }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: docker/setup-buildx-action@8d2750c68a42422c14e847fe6c8ac0403b4cbd6f # v3
+      - uses: docker/login-action@c94ce9fb468520275223c153574b00df6fe4bcc9 # v3
+        if: github.event_name == 'push'
+        with:
+          registry: ${{ env.REGISTRY }}
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      # Pull requests: build for this runner's architecture, load it, and prove the downloaded (checksummed) binaries run.
+      - name: Build (not pushed)
+        if: github.event_name == 'pull_request'
+        uses: docker/build-push-action@10e90e3645eae34f1e60eeb005ba3a3d33f178e8 # v6
+        with:
+          context: bridge
+          platforms: ${{ matrix.platform }}
+          load: true
+          tags: tunnel-bridge:ci
+          provenance: false
+          cache-from: type=gha,scope=tunnel-bridge-${{ matrix.arch }}
+      - name: Smoke test
+        if: github.event_name == 'pull_request'
+        run: |
+          docker run --rm --entrypoint tailscaled tunnel-bridge:ci --version
+          docker run --rm --entrypoint wg tunnel-bridge:ci --version
+          docker run --rm --entrypoint iptables tunnel-bridge:ci --version
+          docker run --rm --entrypoint ip tunnel-bridge:ci -V
+          # Missing settings are a clear error, not a half-built interface.
+          out=$(docker run --rm tunnel-bridge:ci 2>&1 || true)
+          echo "$out"
+          echo "$out" | grep -q WG_PRIVATE_KEY
+
+      # Pushes to main: push this platform's image by digest; `merge` stitches the digests into one tag.
+      - name: Build and push by digest
+        id: push
+        if: github.event_name == 'push'
+        uses: docker/build-push-action@10e90e3645eae34f1e60eeb005ba3a3d33f178e8 # v6
+        with:
+          context: bridge
+          platforms: ${{ matrix.platform }}
+          provenance: false
+          cache-from: type=gha,scope=tunnel-bridge-${{ matrix.arch }}
+          cache-to: type=gha,mode=max,scope=tunnel-bridge-${{ matrix.arch }}
+          outputs: type=image,name=${{ env.IMAGE }},push-by-digest=true,name-canonical=true,push=true
+      - name: Export digest
+        if: github.event_name == 'push'
+        run: |
+          mkdir -p /tmp/digests
+          digest="${{ steps.push.outputs.digest }}"
+          touch "/tmp/digests/${digest#sha256:}"
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        if: github.event_name == 'push'
+        with:
+          name: digests-tunnel-bridge-${{ matrix.arch }}
+          path: /tmp/digests/*
+          if-no-files-found: error
+          retention-days: 1
+
+  merge:
+    name: Publish multi-arch image
+    needs: build
+    if: github.event_name == 'push'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          path: /tmp/digests
+          pattern: digests-tunnel-bridge-*
+          merge-multiple: true
+      - uses: docker/setup-buildx-action@8d2750c68a42422c14e847fe6c8ac0403b4cbd6f # v3
+      - uses: docker/login-action@c94ce9fb468520275223c153574b00df6fe4bcc9 # v3
+        with:
+          registry: ${{ env.REGISTRY }}
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - name: Create the multi-arch tags
+        working-directory: /tmp/digests
+        run: |
+          digests=(*)
+          test "${#digests[@]}" = 2   # one digest per architecture, or something failed silently
+          refs=()
+          for d in "${digests[@]}"; do refs+=("$IMAGE@sha256:$d"); done
+          docker buildx imagetools create -t "$IMAGE:latest" -t "$IMAGE:${{ github.sha }}" "${refs[@]}"
+      - name: Inspect
+        run: docker buildx imagetools inspect "$IMAGE:latest"

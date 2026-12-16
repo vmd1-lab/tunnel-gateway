@@ -1,7 +1,7 @@
 # wstunnel server restrictions: deny by default; one block per agent, keyed by its secret path prefix.
 # Passed with: wstunnel server --restrict-config /etc/wstunnel/restrictions.yaml ws://0.0.0.0:8080
 #
-# This is an EXAMPLE of what the TunnelAgent controller renders (see ../../kubernetes/resources/projects/tunnel-gateway);
+# This is an EXAMPLE of what the TunnelAgent controller renders (see ../../controller);
 # nothing applies this file. The shape was run against a real wstunnel 11.1.0 server: an agent can reverse-tunnel only its own
 # port, a client can reach only its own agent, and removing a block takes effect on the running server without a restart.
 restrictions:

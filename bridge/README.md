@@ -1,7 +1,7 @@
 # tunnel-bridge
 
 The **lab bridge**: one pod per `TunnelAgent` with `bridge: true`, created and pruned by the tunnel-gateway controller
-([kubernetes/resources/projects/tunnel-gateway](../kubernetes/resources/projects/tunnel-gateway/README.md)). It is a Tailscale device in the
+([controller](../controller)). It is a Tailscale device in the
 homelab (`<agent>-bridge`, tagged `tag:agent` by its auth key) that stands in for an agent's server, in both directions and on every port:
 
 ```
@@ -17,7 +17,7 @@ network at all. Not when the network blocks UDP *and* websockets.
 
 | File | Description |
 | :--- | :--- |
-| [Dockerfile](Dockerfile) | Debian slim, wireguard-tools, iptables, iproute2, tailscale (checksummed). Built by `.github/workflows/tunnel-bridge-image.yaml` into `ghcr.io/vmd1-lab/tunnel-bridge`. |
+| [Dockerfile](Dockerfile) | Debian slim, wireguard-tools, iptables, iproute2, tailscale (checksummed). Built by `.github/workflows/bridge-image.yaml` into `ghcr.io/vmd1-lab/tunnel-bridge`. |
 | [entrypoint.sh](entrypoint.sh) | Brings up `wg0` (one peer), `tailscaled` in TUN mode, the DNAT/MASQUERADE/FORWARD rules, then waits on tailscaled. |
 
 ## Configuration (written by the controller into Secret `bridge-<agent>`)
@@ -32,7 +32,7 @@ network at all. Not when the network blocks UDP *and* websockets.
   several MB/s. `BRIDGE_MTU` (controller) sets both ends; do not raise it above ~1170.
 - **Where the traffic enters.** `coordination.vmd1.dev` resolves to the uk-home WAN IP (the health-checked `uk-home.ingress.vmd1.dev`), so the wss tunnel enters at the lab; `coordination.848226.xyz` and
   `.kmnet.uk` enter at the edge nodes and cross to a lab node over Tailscale: the fallback. From an external vantage, UDP-in-wss through home measured ~20% faster than through an edge node.
-- **Direct UDP goes straight to home.** The router forwards UDP 31820-31835 to a lab node (hades-02; NodePorts answer on every node), so `BRIDGE_ENDPOINT_HOSTS` lists `coordination.vmd1.dev` (the home WAN IP)
+- **Direct UDP goes straight to home.** The router forwards UDP 31820-31835 to a lab node (NodePorts answer on every node), so `BRIDGE_ENDPOINT_HOSTS` lists `coordination.vmd1.dev` (the home WAN IP)
   first and the edge domains after it. From an external vantage direct UDP to home measured 3.5-6.7 MB/s against 1.6-4.2 MB/s through an edge node. If home is unreachable the agent spends one 5 s handshake wait
   on it and moves to the edge endpoints.
 

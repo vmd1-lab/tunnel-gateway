@@ -49,7 +49,7 @@ the full list). An optional YAML file (`config.example.yaml`, mounted at `/etc/t
 it exists, for anything the variables do not cover.
 
 ```bash
-cd tunnel-agent && cp docker-compose.yml compose.yml   # edit CANARY, TS_AUTHKEY, TUNNEL_*
+cd agent && cp docker-compose.yml compose.yml   # edit CANARY, TS_AUTHKEY, TUNNEL_*
 docker compose up -d
 curl -s localhost:9099                                 # which pathway won, tunnel URL, tls mode, DNS stats
 ```
@@ -66,14 +66,14 @@ the binary to `/usr/local/bin/vmd1`; without registry credentials, or if the pul
 ## Provisioning a server (Debian / Ubuntu)
 
 ```bash
-tunnel-agent/scripts/make-provision.sh <agent-name> [tailnet-hostname]
+agent/scripts/make-provision.sh <agent-name> [tailnet-hostname]
 # valid for 3 uses until 2026-11-16T...:
 # curl -fsSL https://coordination.vmd1.dev/setup/<agent-name>.<key>?host=<hostname> | sudo sh
 ```
 
 Run the printed line on the server. `make-provision.sh` needs the `TunnelAgent` to exist (`agents.yaml`); it mints a **3-use key** (`<name>.<random>`, expires after 7 days)
 and stores only its hash in `Secret enroll-<name>`. The coordination server answers `GET /setup/<key>` with the provisioning script (rendered from
-`kubernetes/resources/projects/tunnel-gateway/controller/provision.template.sh` and the shared settings in `Secret tunnel-enroll-common`, set with
+[`controller/provision.template.sh`](../controller/provision.template.sh) and the shared settings in `Secret tunnel-enroll-common`, set with
 `scripts/set-enroll-common.sh`: Tailscale key, admin user and SSH key, registry pull account), only for a currently valid key. The script then `POST`s
 `{name, token}` to `https://coordination.<domain>/enroll` (each domain in turn), gets the whole `agent.env` back (the
 agent's own secrets, the shared Tailscale key and `CANARY`), and writes it to `/opt/tunnel-agent/agent.env` (mode 600). Fetching the script does not use a use;
@@ -122,15 +122,15 @@ identity and one state dir. Nothing else is written, apart from `/etc/resolv.con
 ## Server side
 
 Pathway 1 needs only the tailnet. Pathways 2-5 need the gateway: two wstunnel replicas deployed from
-[`kubernetes/resources/projects/tunnel-gateway`](../kubernetes/resources/projects/tunnel-gateway/README.md) (Flux; `coordination[-0|-1].<domain>` on vmd1.dev,
+the deployment manifests in the private homelab repo (`kubernetes/resources/projects/tunnel-gateway`) (Flux; `coordination[-0|-1].<domain>` on vmd1.dev,
 848226.xyz and kmnet.uk, DNS-only records). Nothing is configured by hand there: **one `TunnelAgent` object per
-server** (`kubernetes/resources/projects/tunnel-gateway/agents.yaml`) makes the controller issue that agent's own secrets and allow
+server** (`agents.yaml`, with those manifests) makes the controller issue that agent's own secrets and allow
 them on the gateway. `TUNNEL_VIA_URL` and `TUNNEL_URL` take comma lists (one entry per domain): the agent tries them in order, as `tailscale-wss`, `tailscale-wss-2`, ... and `wss-tunnel`, `wss-tunnel-2`, ... Get the agent's environment with `scripts/agent-env.sh <name>` (add `CANARY` and `TS_AUTHKEY`), revoke it with
 `suspended: true` or by deleting the object, rotate with `rotationToken` (automatic rotation is off unless you set `rotateAfter`, because a running agent reads its credentials once; the old secrets keep
-working for 24 h). The image is built by `.github/workflows/tunnel-agent-image.yaml` (amd64 and arm64 on native runners) and published to
+working for 24 h). The image is built by [`.github/workflows/agent-image.yaml`](../.github/workflows/agent-image.yaml) (amd64 and arm64 on native runners) and published to
 `ghcr.io/vmd1-lab/tunnel-agent` on pushes to `main`.
 
-**The Tailscale ACL** is in `tailscale/policy.hujson` (the PR's `Tailscale ACL Preview` check runs its tests against the real tailnet; merging to main applies it):
+**The Tailscale ACL** is in `tailscale/policy.hujson` of the homelab repo (the PR's `Tailscale ACL Preview` check runs its tests against the real tailnet; merging to main applies it):
 `tag:agent` is owned by `group:admin`, who can reach an agent on tcp 22, 80, 443 and 5000 (and Tailscale SSH, nonroot). An agent
 can reach only `tag:k3s` on 53 and tcp 443, which is what the `CANARY` health check uses (an ingress node, e.g. `100.64.0.10:443`):
 no ssh, no Kubernetes API, no other agents. Mint the auth key as ephemeral, pre-authorized, tag `tag:agent`. Until the policy is
@@ -156,7 +156,7 @@ By default (no `expose:` in the config) the agent publishes **only the host's ss
   with `kubectl`, tries each replica and keeps the one that answers with an SSH banner:
 
 ```bash
-tunnel-agent/scripts/ssh-agent.sh <agent-name> <user> [ssh options or a command]
+agent/scripts/ssh-agent.sh <agent-name> <user> [ssh options or a command]
 ```
 
 (Needs `kubectl`, `wstunnel` and `ssh` on the Mac. The port is allocated by the controller: `kubectl -n tunnel-gateway get ta`.)
@@ -196,7 +196,7 @@ from tailnet peers the ACL allows, not just the `expose` ones (shown in the lab)
 ## Status
 
 Tested in a local Docker lab (Headscale as the control plane, two wstunnel gateways, an internet-less network where only the
-agent sits), plus unit tests (`python -m pytest tunnel-agent kubernetes/resources/projects/tunnel-gateway/controller`).
+agent sits), plus unit tests (`python -m pytest agent controller`).
 
 | Piece | State |
 | :--- | :--- |
@@ -241,8 +241,8 @@ wstunnel pathways do. The DNS stub's DoH upstreams still verify certificates, so
 
 ## WireGuard to a lab bridge (two-way, every port)
 
-With `bridge: true` on the agent's `TunnelAgent` (kubernetes/resources/projects/tunnel-gateway), the controller adds `WG_*` settings to its `agent.env` and runs a
-**lab bridge** for it ([tunnel-bridge](../tunnel-bridge/README.md)): a Tailscale device in the homelab, `<agent>-bridge`, that forwards **every port** to the
+With `bridge: true` on the agent's `TunnelAgent` (see [controller](../controller)), the controller adds `WG_*` settings to its `agent.env` and runs a
+**lab bridge** for it ([tunnel-bridge](../bridge/README.md)): a Tailscale device in the homelab, `<agent>-bridge`, that forwards **every port** to the
 agent over WireGuard, and through which the agent reaches the tailnet (the canary and anything `tag:agent` is granted). The agent does not join the tailnet itself.
 
 Two more pathways, placed to prefer the cheapest route:

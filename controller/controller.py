@@ -79,7 +79,7 @@ class Config:
         self.bridge_pull_policy = e.get("BRIDGE_PULL_POLICY", "")  # empty: Kubernetes' default (Always for :latest)
         self.bridge_endpoint_hosts = [h.strip() for h in e.get(
             "BRIDGE_ENDPOINT_HOSTS", "coordination.vmd1.dev,coordination.848226.xyz,coordination.kmnet.uk").split(",") if h.strip()]
-        # Enrollment: an agent trades a short-lived 3-use token (Secret enroll-<name>, created by tunnel-agent/scripts/make-provision.sh,
+        # Enrollment: an agent trades a short-lived 3-use token (Secret enroll-<name>, created by agent/scripts/make-provision.sh,
         # only its hash is stored) for its whole agent.env, at https://coordination.<domain>/enroll (ingressroute.yaml).
         self.enroll_port = int(e.get("ENROLL_PORT", "8080"))
         self.enroll_common = e.get("ENROLL_COMMON_SECRET", "tunnel-enroll-common")  # TS_AUTHKEY, CANARY (and for /setup: SSH_PUBKEY, ADMIN_USER, REGISTRY_*), same for every agent

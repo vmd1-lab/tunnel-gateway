@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Mint a 3-use enrollment key for a TunnelAgent and print the one-liner that provisions a server with it:
 #
-#   tunnel-agent/scripts/make-provision.sh <agent-name> [tailnet-hostname]
+#   agent/scripts/make-provision.sh <agent-name> [tailnet-hostname]
 #   -> curl -fsSL https://coordination.vmd1.dev/setup/<agent-name>.<key>[?host=<hostname>] | sudo sh
 #
 # The TunnelAgent <agent-name> must exist (agents.yaml). Needs kubectl: only the key's SHA-256 is stored, in Secret enroll-<name>
