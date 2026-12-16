@@ -19,14 +19,13 @@ start_timeout: 30        # how long a pathway gets to pass the canary after star
 # asks these DoH servers in order, then the plain servers, then the network's own resolver. Names without a dot,
 # and .local/.internal/.lan/.cluster.local/the network's search domains, go straight to the network resolver.
 # Everything here is the default; the block is only needed to change it. A DoH entry without `ips` is looked up
-# through the others first (dns.vmd1.dev and dns.example.org have no `ips`: they are bootstrapped over DoH).
+# through the others first (dns.vmd1.dev has no `ips`: it is bootstrapped over DoH).
 # dns:
 #   enabled: true
 #   manage_resolv_conf: true    # false: run the stub but leave /etc/resolv.conf alone
 #   doh:
 #     - {host: dns.google, ips: [8.8.8.8, 8.8.4.4]}
 #     - {host: dns.vmd1.dev}
-#     - {host: dns.example.org}
 #     - {host: cloudflare-dns.com, ips: [1.1.1.1, 1.0.0.1]}
 #   fallback: ["1.1.1.1", "8.8.8.8", "network"]
 

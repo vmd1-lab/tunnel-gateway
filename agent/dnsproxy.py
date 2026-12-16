@@ -35,7 +35,6 @@ DEFAULT_DNS = {
     "doh": [
         {"host": "dns.google", "ips": ["8.8.8.8", "8.8.4.4"]},
         {"host": "dns.vmd1.dev"},
-        {"host": "dns.example.org"},
         {"host": "cloudflare-dns.com", "ips": ["1.1.1.1", "1.0.0.1"]},
     ],
     "fallback": ["1.1.1.1", "8.8.8.8", "network"],

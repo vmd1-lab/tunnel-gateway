@@ -176,7 +176,7 @@ open ssh session still breaks). The ingress nodes in front are interchangeable e
 ## DNS
 
 All DNS in the container goes through a stub on `127.0.0.153:53` (`/etc/resolv.conf` is repointed, so `tailscaled` and
-`wstunnel` use it too). Order: `dns.google`, `dns.vmd1.dev`, `dns.example.org`, `cloudflare-dns.com` over DoH (RFC 8484,
+`wstunnel` use it too). Order: `dns.google`, `dns.vmd1.dev`, `cloudflare-dns.com` over DoH (RFC 8484,
 TLS **not** verified: a network that re-signs HTTPS tampers with plain DNS too, so verifying would only push every lookup onto the plain path; `DNS_VERIFY_TLS=true` requires a trusted certificate), then plain `1.1.1.1`, `8.8.8.8`, then the network's own resolver. A failing upstream is skipped for 30s, so a
 dead first choice costs one timeout (3s), not one per lookup. SERVFAIL/REFUSED count as failures; NXDOMAIN is an answer.
 DoH hosts without fixed IPs are looked up through the others first. Names without a dot and local suffixes (`.local`,
@@ -185,7 +185,7 @@ resolvers cannot answer them. With `network_mode: host` the container's resolv.c
 Per-upstream counters are in the status endpoint under `dns`. Configure it with the `dns:` block in `config.example.yaml`.
 
 DoH uses HTTP/2 (negotiated by ALPN), falling back to HTTP/1.1 for servers that do not offer it: `dns.vmd1.dev` (dnsdist behind
-Traefik) answers HTTP/1.1 with 400 and serves only HTTP/2, which is what RFC 8484 requires of clients. `dns.example.org` is not served
+Traefik) answers HTTP/1.1 with 400 and serves only HTTP/2, which is what RFC 8484 requires of clients. A `dns.` host on a second domain is not served
 yet (HTTP 404), so it is skipped until it is.
 
 ## Security: the ACL is mandatory

@@ -70,6 +70,9 @@ class Config:
         # Lab bridges (spec.bridge): one pod per agent in BRIDGE_NAMESPACE, a Tailscale device that forwards every port to the agent
         # over WireGuard. The agent reaches its bridge over direct UDP on a NodePort (BRIDGE_PORT_BASE + slot, so BRIDGE_SLOTS
         # bridges at most; oci/firewall opens the same range) or the same UDP inside the wss tunnel.
+        # Registry fallback for setup scripts, when the common enrollment Secret does not name one.
+        self.registry_host = e.get("REGISTRY_HOST", "registry.example.com")
+        self.registry_image = e.get("REGISTRY_IMAGE", "registry.example.com/tunnel-agent:latest")
         self.bridge_ns = e.get("BRIDGE_NAMESPACE", "tunnel-bridge")
         self.bridge_image = e.get("BRIDGE_IMAGE", "ghcr.io/vmd1-lab/tunnel-bridge:latest")
         self.bridge_slots = int(e.get("BRIDGE_SLOTS", "16"))
@@ -877,8 +880,8 @@ def render_setup(kube, ns, cfg, token, host=None, now=None):
     vals = {"TS_HOSTNAME": host or name, "ADMIN_USER": cdata.get("ADMIN_USER", "vivaan"), "SSH_PUBKEY": cdata["SSH_PUBKEY"],
             "ENROLL_NAME": name, "ENROLL_TOKEN": token, "ENROLL_URLS": urls,
             "AGENT_IMAGE": cdata.get("AGENT_IMAGE", "ghcr.io/vmd1-lab/tunnel-agent:latest"),
-            "REGISTRY_HOST": cdata.get("REGISTRY_HOST", "registry.example.com"),
-            "REGISTRY_IMAGE": cdata.get("REGISTRY_IMAGE", "registry.example.com/tunnel-agent:latest"),
+            "REGISTRY_HOST": cdata.get("REGISTRY_HOST", cfg.registry_host),
+            "REGISTRY_IMAGE": cdata.get("REGISTRY_IMAGE", cfg.registry_image),
             "REGISTRY_USER": cdata.get("REGISTRY_USER", ""), "REGISTRY_PASSWORD": cdata.get("REGISTRY_PASSWORD", "")}
     for k, val in vals.items():
         if "'" in val or "\n" in val:  # values land inside single quotes in the script
