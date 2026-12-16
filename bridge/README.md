@@ -17,7 +17,7 @@ network at all. Not when the network blocks UDP *and* websockets.
 
 | File | Description |
 | :--- | :--- |
-| [Dockerfile](Dockerfile) | Debian slim, wireguard-tools, iptables, iproute2, tailscale (checksummed). Built by `.github/workflows/tunnel-bridge-image.yaml` into `ghcr.io/vmd1/tunnel-bridge`. |
+| [Dockerfile](Dockerfile) | Debian slim, wireguard-tools, iptables, iproute2, tailscale (checksummed). Built by `.github/workflows/tunnel-bridge-image.yaml` into `ghcr.io/vmd1-lab/tunnel-bridge`. |
 | [entrypoint.sh](entrypoint.sh) | Brings up `wg0` (one peer), `tailscaled` in TUN mode, the DNAT/MASQUERADE/FORWARD rules, then waits on tailscaled. |
 
 ## Configuration (written by the controller into Secret `bridge-<agent>`)
