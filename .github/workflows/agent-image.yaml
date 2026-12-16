@@ -6,6 +6,7 @@ name: Tunnel Agent Image
 # and merged into one multi-arch tag (:latest and :<sha>). The private homelab repo mirrors :latest to registry.example.com
 # for agents whose network blocks ghcr.io.
 on:
+  workflow_dispatch:
   pull_request:
     paths:
       - 'agent/**'

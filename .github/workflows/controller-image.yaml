@@ -3,6 +3,7 @@ name: Tunnel Controller Image
 # The TunnelAgent controller and restrictions sync -> ghcr.io/<owner>/tunnel-controller. Pull requests: unit tests and an
 # amd64 build (nothing is pushed). Pushes to main: both architectures on native runners, merged into :latest and :<sha>.
 on:
+  workflow_dispatch:
   pull_request:
     paths:
       - 'controller/**'

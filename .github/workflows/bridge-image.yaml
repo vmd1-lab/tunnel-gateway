@@ -5,6 +5,7 @@ name: Tunnel Bridge Image
 # bundled binaries (nothing is pushed; arm64 is skipped to save runner minutes). Pushes to main: both architectures on native runners (no QEMU), each pushed by digest
 # and merged into one multi-arch tag (:latest and :<sha>).
 on:
+  workflow_dispatch:
   pull_request:
     paths:
       - 'bridge/**'
