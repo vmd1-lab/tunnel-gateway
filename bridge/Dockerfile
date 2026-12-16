@@ -2,7 +2,7 @@
 # The lab bridge: one pod per TunnelAgent with `bridge: true` (kubernetes/resources/projects/tunnel-gateway, run by its controller).
 # A Tailscale device in the homelab that forwards every port to the agent over WireGuard, and masquerades the agent into the tailnet.
 FROM python:3.12-slim@sha256:4840d514c583a4d3d8cad3940e68dee6f0f6f3635c12fcd0a3d74c21a5b93a54
-LABEL org.opencontainers.image.source="https://github.com/vmd1/homelab" \
+LABEL org.opencontainers.image.source="https://github.com/vmd1-lab/homelab" \
       org.opencontainers.image.description="Homelab tunnel bridge: a Tailscale device forwarding all ports to a tunnel-agent over WireGuard"
 ARG TARGETARCH
 ARG TS_VERSION=1.104.5
