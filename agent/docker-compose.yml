@@ -1,6 +1,6 @@
 services:
   tunnel:
-    image: ghcr.io/vmd1/tunnel-agent:latest      # or `build: .`
+    image: ghcr.io/vmd1-lab/tunnel-agent:latest      # or `build: .`
     restart: unless-stopped
     network_mode: host                            # "ssh to the server" means the server's own sshd
     cap_add: [NET_ADMIN]                          # with /dev/net/tun: a real tailscale0, so every host port is reachable

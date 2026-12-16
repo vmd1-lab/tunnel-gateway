@@ -128,7 +128,7 @@ server** (`kubernetes/resources/projects/tunnel-gateway/agents.yaml`) makes the 
 them on the gateway. `TUNNEL_VIA_URL` and `TUNNEL_URL` take comma lists (one entry per domain): the agent tries them in order, as `tailscale-wss`, `tailscale-wss-2`, ... and `wss-tunnel`, `wss-tunnel-2`, ... Get the agent's environment with `scripts/agent-env.sh <name>` (add `CANARY` and `TS_AUTHKEY`), revoke it with
 `suspended: true` or by deleting the object, rotate with `rotationToken` (automatic rotation is off unless you set `rotateAfter`, because a running agent reads its credentials once; the old secrets keep
 working for 24 h). The image is built by `.github/workflows/tunnel-agent-image.yaml` (amd64 and arm64 on native runners) and published to
-`ghcr.io/vmd1/tunnel-agent` on pushes to `main`.
+`ghcr.io/vmd1-lab/tunnel-agent` on pushes to `main`.
 
 **The Tailscale ACL** is in `tailscale/policy.hujson` (the PR's `Tailscale ACL Preview` check runs its tests against the real tailnet; merging to main applies it):
 `tag:agent` is owned by `group:admin`, who can reach an agent on tcp 22, 80, 443 and 5000 (and Tailscale SSH, nonroot). An agent
