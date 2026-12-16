@@ -1,8 +1,8 @@
 # Gateway (server side of the wstunnel pathways)
 
-The gateway is deployed from [`kubernetes/resources/projects/tunnel-gateway`](../../kubernetes/resources/projects/tunnel-gateway/README.md):
+The gateway is deployed from the deployment manifests in the private homelab repo (`kubernetes/resources/projects/tunnel-gateway`):
 two wstunnel replicas behind Traefik, driven by `TunnelAgent` objects (one per server) that a controller turns into per-agent credentials
-and the gateway's restrictions. See that README for how it works and how to add, revoke and rotate an agent.
+and the gateway's restrictions. See the README next to them for how it works and how to add, revoke and rotate an agent.
 
 `restrictions.yaml` here is an annotated **example of what the controller renders** for one agent (it is not applied anywhere); it is
 handy for understanding what each secret can do, or for running a gateway by hand outside the cluster:

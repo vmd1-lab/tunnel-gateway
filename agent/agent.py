@@ -1288,7 +1288,7 @@ def config_from_env(env):
                         native Tailscale); WG_TUNNEL_TARGET (host:port the gateway dials) adds `wireguard-wss`, the same UDP inside
                         the TUNNEL_VIA_URL tunnel. Needs NET_ADMIN and the wireguard kernel module, not /dev/net/tun.
                         WG_BRIDGE_NAME (the bridge's tailnet name, informational), WG_IFACE (wg0), WG_MTU (1100: full-size WireGuard packets do not
-                        survive the cluster's 1230-byte pod MTU, see tunnel-bridge/README.md)
+                        survive the cluster's 1230-byte pod MTU, see bridge/README.md)
       TUN               auto (default: on when /dev/net/tun and NET_ADMIN exist) | true | false
       EXPOSE            default ssh only; "name=host:port:tailnet_port[:gateway_port],..."; "none" publishes nothing
       AUTO_TRUST_CA     false (default) | true | sha256:<fingerprint>[,...]: probe well-known sites at start-up and, if the network
