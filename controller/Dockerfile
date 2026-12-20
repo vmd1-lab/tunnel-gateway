@@ -1,4 +1,4 @@
-# syntax=docker/dockerfile:1
+# syntax=docker/dockerfile:1@sha256:572cebbc2b15e6f84c077742952674889cb63cd5e9b80abdffcbe587b6f19183
 # The TunnelAgent controller (controller.py) and the gateway's restrictions sync (sync.py): standard library only.
 FROM python:3.15-alpine@sha256:0f9552bb28711333da16915ec146f5e6bb44a7fdac9ced15dc17c2e0206346dd
 LABEL org.opencontainers.image.source="https://github.com/vmd1-lab/tunnel-gateway" \
