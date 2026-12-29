@@ -94,7 +94,7 @@ jobs:
       # Pull requests: build for this runner's architecture, load it, and prove the downloaded (checksummed) binaries run.
       - name: Build (not pushed)
         if: github.event_name == 'pull_request'
-        uses: docker/build-push-action@10e90e3645eae34f1e60eeb005ba3a3d33f178e8 # v6
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7
         with:
           context: bridge
           platforms: ${{ matrix.platform }}
@@ -118,7 +118,7 @@ jobs:
       - name: Build and push by digest
         id: push
         if: github.event_name == 'push'
-        uses: docker/build-push-action@10e90e3645eae34f1e60eeb005ba3a3d33f178e8 # v6
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7
         with:
           context: bridge
           platforms: ${{ matrix.platform }}
